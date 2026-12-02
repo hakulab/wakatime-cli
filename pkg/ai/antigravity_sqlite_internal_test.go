@@ -81,6 +81,7 @@ func TestAntigravitySQLiteModifiedAfter(t *testing.T) {
 func appendAntigravityProtoBytes(dst []byte, fieldNum uint64, data []byte) []byte {
 	dst = binary.AppendUvarint(dst, (fieldNum<<3)|2)
 	dst = binary.AppendUvarint(dst, uint64(len(data)))
+
 	return append(dst, data...)
 }
 
@@ -91,6 +92,7 @@ func encodeAntigravityToolStep(t *testing.T, name string, args map[string]any) [
 	require.NoError(t, err)
 
 	var tool []byte
+
 	tool = appendAntigravityProtoBytes(tool, 2, []byte(name))
 	tool = appendAntigravityProtoBytes(tool, 3, rawArgs)
 
@@ -133,25 +135,37 @@ func TestAntigravityTools(t *testing.T) {
 			wantIsWrite: false,
 		},
 		{
-			name:            "cli write_file with Path and Content",
-			toolName:        "write_file",
-			args:            map[string]any{"Path": "/workspace/src/new.rs", "Content": "fn main() {\n\tprintln!(\"hi\");\n}", "Overwrite": true},
+			name:     "cli write_file with Path and Content",
+			toolName: "write_file",
+			args: map[string]any{
+				"Path":      "/workspace/src/new.rs",
+				"Content":   "fn main() {\n\tprintln!(\"hi\");\n}",
+				"Overwrite": true,
+			},
 			wantEntity:      "/workspace/src/new.rs",
 			wantIsWrite:     true,
 			wantLineChanges: heartbeat.PointerTo(3),
 		},
 		{
-			name:            "cli edit_file adding lines",
-			toolName:        "edit_file",
-			args:            map[string]any{"Path": "/workspace/src/main.rs", "Target": "let x = 1;", "Replacement": "let x = 1;\nlet y = 2;\nlet z = 3;"},
+			name:     "cli edit_file adding lines",
+			toolName: "edit_file",
+			args: map[string]any{
+				"Path":        "/workspace/src/main.rs",
+				"Target":      "let x = 1;",
+				"Replacement": "let x = 1;\nlet y = 2;\nlet z = 3;",
+			},
 			wantEntity:      "/workspace/src/main.rs",
 			wantIsWrite:     true,
 			wantLineChanges: heartbeat.PointerTo(2),
 		},
 		{
-			name:            "cli edit_file deleting lines",
-			toolName:        "edit_file",
-			args:            map[string]any{"Path": "/workspace/src/main.rs", "Target": "line1\nline2", "Replacement": ""},
+			name:     "cli edit_file deleting lines",
+			toolName: "edit_file",
+			args: map[string]any{
+				"Path":        "/workspace/src/main.rs",
+				"Target":      "line1\nline2\nline3",
+				"Replacement": "line1",
+			},
 			wantEntity:      "/workspace/src/main.rs",
 			wantIsWrite:     true,
 			wantLineChanges: heartbeat.PointerTo(-2),
@@ -165,9 +179,12 @@ func TestAntigravityTools(t *testing.T) {
 			wantLineChanges: heartbeat.PointerTo(0),
 		},
 		{
-			name:            "ide write_to_file with TargetFile and CodeContent",
-			toolName:        "write_to_file",
-			args:            map[string]any{"TargetFile": "/workspace/main.go", "CodeContent": "package main\n\nfunc main() {}"},
+			name:     "ide write_to_file with TargetFile and CodeContent",
+			toolName: "write_to_file",
+			args: map[string]any{
+				"TargetFile":  "/workspace/main.go",
+				"CodeContent": "package main\n\nfunc main() {}",
+			},
 			wantEntity:      "/workspace/main.go",
 			wantIsWrite:     true,
 			wantLineChanges: heartbeat.PointerTo(3),

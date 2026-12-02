@@ -413,21 +413,12 @@ func antigravityToolLineChanges(name string, args map[string]any) *int {
 	case "edit_file":
 		target, hasTarget := args["Target"].(string)
 		replacement, hasReplacement := args["Replacement"].(string)
+
 		if !hasTarget && !hasReplacement {
 			return nil
 		}
 
-		var count int
-		switch {
-		case strings.TrimSpace(target) == "" && strings.TrimSpace(replacement) == "":
-			count = 0
-		case strings.TrimSpace(target) == "":
-			count = countStringLines(replacement)
-		case strings.TrimSpace(replacement) == "":
-			count = -countStringLines(target)
-		default:
-			count = countStringLines(replacement) - countStringLines(target)
-		}
+		count := countStringLines(replacement) - countStringLines(target)
 
 		return &count
 	}
