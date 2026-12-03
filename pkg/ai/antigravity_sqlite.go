@@ -361,21 +361,28 @@ func (g Gemini) antigravityTools(transcript antigravityTranscript, root []antigr
 				continue
 			}
 			// A reference from committed generation metadata establishes completion.
-			file := firstNonEmptyString(genericAIString(args["TargetFile"]), genericAIString(args["AbsolutePath"]),
-				genericAIString(args["file_path"]))
+			file := firstNonEmptyString(
+				genericAIString(args["TargetFile"]),
+				genericAIString(args["AbsolutePath"]),
+				genericAIString(args["file_path"]),
+				genericAIString(args["Path"]),
+				genericAIString(args["path"]),
+			)
 			if file == "" {
 				continue
 			}
 
-			write := name == "write_to_file" || name == "replace_file_content" || name == "multi_replace_file_content"
+			write := name == "write_to_file" || name == "replace_file_content" || name == "multi_replace_file_content" ||
+				name == "write_file" || name == "edit_file"
 
-			activity := genericAIEvent{sessionID: transcript.sessionID, model: model, timestamp: stamp, filePath: file,
-				toolName: name, isWrite: write}
-			if name == "write_to_file" {
-				if content, ok := args["CodeContent"].(string); ok {
-					count := countStringLines(content)
-					activity.lineChanges = &count
-				}
+			activity := genericAIEvent{
+				sessionID:   transcript.sessionID,
+				model:       model,
+				timestamp:   stamp,
+				filePath:    file,
+				toolName:    name,
+				isWrite:     write,
+				lineChanges: antigravityToolLineChanges(name, args),
 			}
 
 			emitted := genericAIEventHeartbeats(g, ParserConfig(g), activity)
@@ -389,4 +396,32 @@ func (g Gemini) antigravityTools(transcript antigravityTranscript, root []antigr
 	}
 
 	return result
+}
+
+func antigravityToolLineChanges(name string, args map[string]any) *int {
+	switch name {
+	case "write_to_file":
+		if content, ok := args["CodeContent"].(string); ok {
+			count := countStringLines(content)
+			return &count
+		}
+	case "write_file":
+		if content, ok := args["Content"].(string); ok {
+			count := countStringLines(content)
+			return &count
+		}
+	case "edit_file":
+		target, hasTarget := args["Target"].(string)
+		replacement, hasReplacement := args["Replacement"].(string)
+
+		if !hasTarget && !hasReplacement {
+			return nil
+		}
+
+		count := countStringLines(replacement) - countStringLines(target)
+
+		return &count
+	}
+
+	return nil
 }
