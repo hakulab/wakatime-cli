@@ -26,7 +26,7 @@ buildGo127Module (finalAttrs: {
   version = lib.trim (builtins.readFile ../VERSION);
   src = source;
 
-  vendorHash = "sha256-Tz0MvNU9iuIMNzWsy/R8+onBb2iZBCAem2XyAH8pVP4=";
+  vendorHash = "sha256-8ouzXm5SBed/OXfEL6Pn806fkuDGmGWc1RdSzN/eLL0=";
   subPackages = [ "." ];
   env.CGO_ENABLED = 0;
 
