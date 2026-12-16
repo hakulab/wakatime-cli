@@ -2,23 +2,28 @@ name: Portable Release
 
 on:
   workflow_call:
+    inputs:
+      include-macos:
+        description: Build the macOS release archive
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.entry.target }})
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - target: linux-amd64
-            runner: ubuntu-24.04
-          - target: linux-arm64
-            runner: ubuntu-24.04-arm
-          - target: darwin-arm64
-            runner: macos-latest
-    runs-on: ${{ matrix.runner }}
+        entry: >-
+          ${{ fromJSON(
+            inputs.include-macos &&
+            '[{"target":"linux-amd64","runner":"ubuntu-24.04"},{"target":"linux-arm64","runner":"ubuntu-24.04-arm"},{"target":"darwin-arm64","runner":"macos-latest"}]' ||
+            '[{"target":"linux-amd64","runner":"ubuntu-24.04"},{"target":"linux-arm64","runner":"ubuntu-24.04-arm"}]'
+          ) }}
+    runs-on: ${{ matrix.entry.runner }}
 
     steps:
       -
@@ -32,12 +37,12 @@ jobs:
           cache: false
       -
         name: Build and verify archive
-        run: python3 bin/package_release.py "${{ matrix.target }}"
+        run: python3 bin/package_release.py "${{ matrix.entry.target }}"
       -
         name: Upload archive
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.entry.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
@@ -63,6 +68,7 @@ jobs:
           name: release-linux-arm64
           path: dist
       -
+        if: ${{ inputs.include-macos }}
         name: Download macOS arm64
         uses: actions/download-artifact@v4
         with:
@@ -71,6 +77,8 @@ jobs:
       -
         name: Generate checksums
         shell: bash
+        env:
+          INCLUDE_MACOS: ${{ inputs.include-macos }}
         run: |
           set -euo pipefail
           version=$(<VERSION)
@@ -78,9 +86,11 @@ jobs:
           files=(
             "wakatime-cli-${version}-linux-amd64.tar.gz"
             "wakatime-cli-${version}-linux-arm64.tar.gz"
-            "wakatime-cli-${version}-darwin-arm64.tar.gz"
           )
-          [[ $(find . -mindepth 1 -maxdepth 1 | wc -l) -eq 3 ]]
+          if [[ "$INCLUDE_MACOS" == true ]]; then
+            files+=("wakatime-cli-${version}-darwin-arm64.tar.gz")
+          fi
+          [[ $(find . -mindepth 1 -maxdepth 1 | wc -l) -eq ${#files[@]} ]]
           sha256sum "${files[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
       -

@@ -138,6 +138,7 @@ jobs:
 
   test-macos:
     name: Unit Tests macOS
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: macos-latest
     steps:
       -
@@ -164,6 +165,7 @@ jobs:
 
   test-integration-macos:
     name: Integration Tests macOS
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: macos-latest
     steps:
       -
@@ -189,6 +191,7 @@ jobs:
 
   test-shell-script:
     name: Unit Tests Shell Script
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: macos-latest
     steps:
       -
@@ -237,8 +240,14 @@ jobs:
       contents: read
       id-token: write
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: >-
+          ${{ fromJSON(
+            github.event_name != 'pull_request' &&
+            '["ubuntu-latest", "macos-latest"]' ||
+            '["ubuntu-latest"]'
+          ) }}
     runs-on: ${{ matrix.os }}
     steps:
       -
@@ -247,7 +256,7 @@ jobs:
         with:
           persist-credentials: false
       -
-        uses: hakulab/devkit/.github/actions/setup-nix@v7
+        uses: hakulab/devkit/.github/actions/setup-nix@v8
       -
         name: Check package
         run: nix flake check --print-build-logs
@@ -255,6 +264,8 @@ jobs:
   portable-release:
     name: Portable Release
     uses: ./.github/workflows/release-build.yml
+    with:
+      include-macos: ${{ github.event_name != 'pull_request' }}
 
   result:
     name: CI Result
@@ -284,7 +295,7 @@ jobs:
         run: test "$RESULT" = success
       -
         name: Check results
-        uses: hakulab/devkit/.github/actions/ci-result@v7
+        uses: hakulab/devkit/.github/actions/ci-result@v8
 
   version:
     name: Version
