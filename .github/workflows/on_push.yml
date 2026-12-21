@@ -235,20 +235,11 @@ jobs:
         run: make test-ip
 
   nix:
-    name: Nix (${{ matrix.os }})
+    name: Nix (Linux)
     permissions:
       contents: read
       id-token: write
-    strategy:
-      fail-fast: false
-      matrix:
-        os: >-
-          ${{ fromJSON(
-            github.event_name != 'pull_request' &&
-            '["ubuntu-latest", "macos-latest"]' ||
-            '["ubuntu-latest"]'
-          ) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       -
         name: Checkout
@@ -259,7 +250,7 @@ jobs:
         uses: hakulab/devkit/.github/actions/setup-nix@v12
       -
         name: Check package
-        run: nix flake check --print-build-logs
+        run: nix flake check --all-systems --print-build-logs
 
   portable-release:
     name: Portable Release
