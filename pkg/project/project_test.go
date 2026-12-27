@@ -21,6 +21,8 @@ import (
 
 func TestWithDetection_EntityNotFile(t *testing.T) {
 	ctx := t.Context()
+	folder := project.FormatProjectFolder(ctx, t.TempDir())
+	missing := filepath.Join(folder, "deleted")
 
 	tests := map[string]struct {
 		Heartbeats  []heartbeat.Heartbeat
@@ -93,16 +95,33 @@ func TestWithDetection_EntityNotFile(t *testing.T) {
 				{
 					EntityType:          heartbeat.AppType,
 					ProjectAlternate:    "pci",
-					ProjectPathOverride: "/home/user/projects/proj-from-folder/",
+					ProjectPathOverride: folder,
 				},
 			},
 			Expected: heartbeat.Heartbeat{
 				Branch:              heartbeat.PointerTo(""),
 				EntityType:          heartbeat.AppType,
-				Project:             heartbeat.PointerTo("proj-from-folder"),
+				Project:             heartbeat.PointerTo(filepath.Base(folder)),
 				ProjectAlternate:    "pci",
-				ProjectPath:         "/home/user/projects/proj-from-folder/",
-				ProjectPathOverride: "/home/user/projects/proj-from-folder/",
+				ProjectPath:         folder,
+				ProjectPathOverride: folder,
+			},
+		},
+		"entity not file with missing project folder prefers alternate": {
+			Heartbeats: []heartbeat.Heartbeat{
+				{
+					EntityType:          heartbeat.AppType,
+					ProjectAlternate:    "pci",
+					ProjectPathOverride: missing,
+				},
+			},
+			Expected: heartbeat.Heartbeat{
+				Branch:              heartbeat.PointerTo(""),
+				EntityType:          heartbeat.AppType,
+				Project:             heartbeat.PointerTo("pci"),
+				ProjectAlternate:    "pci",
+				ProjectPath:         project.FormatProjectFolder(ctx, missing),
+				ProjectPathOverride: missing,
 			},
 		},
 	}

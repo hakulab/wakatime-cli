@@ -29,13 +29,26 @@ type Git struct {
 // Detect gets information about the git project for a given file.
 // It tries to return a project and branch name.
 func (g Git) Detect(ctx context.Context) (Result, bool, error) {
-	fp := g.Filepath
+	dotGit, found := FindFileOrDirectory(ctx, g.Filepath, ".git")
+	if mainGit, wt := deletedWorktree(g.Filepath, dotGit); mainGit != "" {
+		result, ok, err := g.detect(ctx, mainGit, true)
+		if ok {
+			result.Branch = ""
+			result.WorktreeFolder = wt
+		}
 
-	// Find for .git file or directory
-	dotGit, found := FindFileOrDirectory(ctx, fp, ".git")
+		return result, ok, err
+	}
+
 	if !found {
 		return Result{}, false, nil
 	}
+
+	return g.detect(ctx, dotGit, false)
+}
+
+func (g Git) detect(ctx context.Context, dotGit string, deleted bool) (Result, bool, error) {
+	fp := g.Filepath
 
 	// Find for gitdir path
 	gitdir, err := findGitdir(ctx, dotGit)
@@ -44,6 +57,12 @@ func (g Git) Detect(ctx context.Context) (Result, bool, error) {
 	}
 
 	worktreeFolder := filepath.Dir(dotGit)
+	if deleted && gitdir == "" {
+		return Result{
+			Project: projectOrRemote(ctx, filepath.Base(worktreeFolder), g.ProjectFromGitRemote, dotGit),
+			Folder:  worktreeFolder,
+		}, true, nil
+	}
 
 	commondir, ok, err := findCommondir(ctx, gitdir)
 	if err != nil {
@@ -114,6 +133,38 @@ func (g Git) Detect(ctx context.Context) (Result, bool, error) {
 	}
 
 	return Result{}, false, nil
+}
+
+// A deleted nested worktree can still resolve to the main .git, whose HEAD belongs to a different checkout.
+func deletedWorktree(fp, dotGit string) (string, string) {
+	if !strings.Contains(fp, "worktrees") {
+		return "", ""
+	}
+
+	for wt := filepath.Clean(fp); !isRootPath(wt); wt = filepath.Dir(wt) {
+		parent := filepath.Dir(wt)
+		dir, name := filepath.Split(parent)
+
+		var repo string
+
+		switch {
+		case strings.HasSuffix(name, "__worktrees") && name != "__worktrees":
+			repo = filepath.Join(dir, strings.TrimSuffix(name, "__worktrees"))
+		case name == ".worktrees":
+			repo = filepath.Dir(parent)
+		case name == "worktrees" && filepath.Base(dir) == ".claude":
+			repo = filepath.Dir(filepath.Dir(parent))
+		default:
+			continue
+		}
+
+		mainGit := filepath.Join(repo, ".git")
+		if (dotGit == mainGit || (dotGit == "" && fileOrDirExists(mainGit))) && pathMissing(wt) {
+			return mainGit, wt
+		}
+	}
+
+	return "", ""
 }
 
 // shouldTakeSubmodule checks a filepath against the passed in regex patterns to determine,
@@ -275,7 +326,7 @@ func findGitRemote(ctx context.Context, fp string) (string, error) {
 				return "", err
 			}
 
-			return gitRemoteProject(remote)
+			return GitRemoteProject(remote)
 		}
 	}
 
@@ -308,7 +359,9 @@ func gitConfigRemoteValue(value string) (string, error) {
 	return strconv.Unquote(quoted)
 }
 
-func gitRemoteProject(remote string) (string, error) {
+// GitRemoteProject returns the repository path with its namespace and without a trailing .git suffix.
+// It returns an empty name for local or unsupported remotes and an error for malformed URLs of supported schemes.
+func GitRemoteProject(remote string) (string, error) {
 	host, path, ok := strings.Cut(remote, ":")
 	if !ok || host == "" || strings.ContainsAny(host, `/\`) || filepath.VolumeName(remote) != "" {
 		return "", nil

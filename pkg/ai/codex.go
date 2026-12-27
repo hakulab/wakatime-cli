@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
 	"github.com/wakatime/wakatime-cli/pkg/ini"
 	"github.com/wakatime/wakatime-cli/pkg/log"
+	"github.com/wakatime/wakatime-cli/pkg/project"
 )
 
 // Codex contains params for detecting heartbeats from Codex session transcripts.
@@ -23,9 +25,11 @@ type Codex ParserConfig
 
 type (
 	codexSessionState struct {
+		branch   string
 		cwd      string
 		entity   string
 		id       string
+		project  string
 		source   string
 		version  string
 		parentID string
@@ -64,21 +68,17 @@ type (
 		sessionID         string
 	}
 
-	codexSessionMeta struct {
-		Type      string    `json:"type"`
-		Timestamp time.Time `json:"timestamp"`
-		Payload   *struct {
-			ID             *string         `json:"id"`
-			Cwd            *string         `json:"cwd"`
-			Source         json.RawMessage `json:"source"`
-			ForkedFromID   string          `json:"forked_from_id"`
-			ParentThreadID string          `json:"parent_thread_id"`
-			ThreadSource   string          `json:"thread_source"`
-			Version        *string         `json:"cli_version"`
-		} `json:"payload"`
-	}
-
 	codexPayload struct {
+		ID             *string         `json:"id"`
+		Source         json.RawMessage `json:"source"`
+		ForkedFromID   string          `json:"forked_from_id"`
+		ParentThreadID string          `json:"parent_thread_id"`
+		ThreadSource   string          `json:"thread_source"`
+		Version        *string         `json:"cli_version"`
+		Git            *struct {
+			Branch        string `json:"branch"`
+			RepositoryURL string `json:"repository_url"`
+		} `json:"git"`
 		Type              *string                     `json:"type"`
 		Name              *string                     `json:"name"`
 		Input             *string                     `json:"input"`
@@ -539,7 +539,7 @@ func (g Codex) parseTranscriptFrom(ctx context.Context, transcript string, start
 		}
 	}
 
-	state.applySubscriptionPlan()
+	state.applySessionInfo(session)
 
 	return translateWSLHeartbeats(transcript, state.heartbeats), nil
 }
@@ -558,7 +558,7 @@ func (g Codex) readSessionState(logger *log.Logger, fh *os.File, transcript stri
 	}
 
 	if len(firstLine) > 0 {
-		var sessionMeta *codexSessionMeta
+		var sessionMeta *codexLogLine
 		if err := json.Unmarshal(firstLine, &sessionMeta); err != nil {
 			logger.Debugf("failed parsing codex session metadata from %q: %s", transcript, err)
 		} else {
@@ -894,13 +894,11 @@ func (s *codexParseState) trackSubscriptionPlan(logLine codexLogLine) {
 	s.subscriptionPlan = strings.TrimSpace(*logLine.Payload.Limits.PlanType)
 }
 
-func (s *codexParseState) applySubscriptionPlan() {
-	if s.subscriptionPlan == "" {
-		return
-	}
-
+func (s *codexParseState) applySessionInfo(session codexSessionState) {
 	for i := range s.heartbeats {
 		s.heartbeats[i].AISubscriptionPlan = s.subscriptionPlan
+		s.heartbeats[i].BranchAlternate = session.branch
+		s.heartbeats[i].ProjectAlternate = session.project
 	}
 }
 
@@ -944,7 +942,7 @@ func withinOneSecondAfter(timestamp time.Time, previous time.Time) bool {
 	return !previous.IsZero() && !timestamp.Before(previous) && timestamp.Sub(previous) <= time.Second
 }
 
-func (Codex) updateSessionInfo(state *codexSessionState, sessionMeta *codexSessionMeta) {
+func (Codex) updateSessionInfo(state *codexSessionState, sessionMeta *codexLogLine) {
 	if sessionMeta == nil || sessionMeta.Type != "session_meta" || sessionMeta.Payload == nil {
 		return
 	}
@@ -959,6 +957,13 @@ func (Codex) updateSessionInfo(state *codexSessionState, sessionMeta *codexSessi
 
 	if sessionMeta.Payload.Version != nil && *sessionMeta.Payload.Version != "" {
 		state.version = *sessionMeta.Payload.Version
+	}
+
+	if git := sessionMeta.Payload.Git; git != nil {
+		state.branch = git.Branch
+		if remote, err := project.GitRemoteProject(git.RepositoryURL); err == nil && remote != "" {
+			state.project = path.Base(remote)
+		}
 	}
 
 	state.parentID = firstNonEmptyString(sessionMeta.Payload.ForkedFromID, sessionMeta.Payload.ParentThreadID)
