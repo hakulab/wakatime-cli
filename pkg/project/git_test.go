@@ -249,6 +249,45 @@ func TestGit_Detect_WorktreeGitRemote(t *testing.T) {
 	}, result)
 }
 
+func TestGit_Detect_DeletedWorktree(t *testing.T) {
+	fp := setupTestGitWorktree(t)
+	repo := filepath.Join(fp, "wakatime-cli")
+	sibling := filepath.Join(fp, "wakatime-cli__worktrees", "api")
+
+	tests := []struct {
+		name     string
+		worktree string
+		path     string
+		remote   bool
+		project  string
+	}{
+		{"sibling", sibling, "", false, "wakatime-cli"},
+		{"sibling file", sibling, "file.go", true, "wakatime/wakatime-cli"},
+		{"Claude", filepath.Join(repo, ".claude", "worktrees", "api"), "", false, "wakatime-cli"},
+		{"nested file", filepath.Join(repo, ".worktrees", "api"), "src/file.go", false, "wakatime-cli"},
+		{"linked checkout", filepath.Join(fp, "api", ".worktrees", "gone"), "src/file.go", false, "wakatime-cli"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			g := project.Git{
+				Filepath:             filepath.Join(test.worktree, test.path),
+				ProjectFromGitRemote: test.remote,
+			}
+
+			result, detected, err := g.Detect(t.Context())
+			require.NoError(t, err)
+
+			assert.True(t, detected)
+			assert.Equal(t, project.Result{
+				Project:        test.project,
+				Folder:         repo,
+				WorktreeFolder: test.worktree,
+			}, result)
+		})
+	}
+}
+
 func TestGit_Detect_Worktree_BareRepo(t *testing.T) {
 	tests := []struct {
 		name    string

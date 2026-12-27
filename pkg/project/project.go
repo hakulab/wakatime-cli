@@ -201,14 +201,8 @@ func WithDetection(config Config) heartbeat.HandleOption {
 					folder = windows.FormatFilePath(folder)
 				}
 
-				// Use project folder last part as project name
 				if result.Project == "" && h.ProjectPathOverride != "" {
-					proj := filepath.Base(folder)
-
-					if proj != "." && proj != "/" {
-						result.Project = proj
-					}
-
+					result.Project = folderProject(folder, h.ProjectAlternate)
 					result.Folder = folder
 				}
 
@@ -263,6 +257,19 @@ func WithDetection(config Config) heartbeat.HandleOption {
 			return next(ctx, hh)
 		}
 	}
+}
+
+func folderProject(folder, alternate string) string {
+	if alternate != "" && pathMissing(folder) {
+		return alternate
+	}
+
+	name := filepath.Base(folder)
+	if name == "." || name == "/" {
+		return alternate
+	}
+
+	return name
 }
 
 // Detect finds the current project and branch from config plugins.
@@ -767,6 +774,11 @@ func FormatProjectFolder(ctx context.Context, fp string) string {
 	}
 
 	return formatted
+}
+
+func pathMissing(fp string) bool {
+	_, err := os.Stat(fp)
+	return os.IsNotExist(err)
 }
 
 // fileOrDirExists checks if a file or directory exist.

@@ -45,6 +45,8 @@ func TestCodexParse(t *testing.T) {
 
 	for _, h := range got {
 		assert.Equal(t, "plus", h.AISubscriptionPlan)
+		assert.Equal(t, "major/codex", h.BranchAlternate)
+		assert.Equal(t, "wakatime-cli", h.ProjectAlternate)
 	}
 
 	assert.Equal(t, "Codex rollout-2026-03-28T07-33-13-019d3438-39ae-7fb2-8526-d6c02ba3577c", got[0].Entity)
@@ -1101,6 +1103,7 @@ func TestCodexParse_RelativePatchPathUsesTurnContextCwd(t *testing.T) {
 
 	writeCodexTestTranscript(t, "session.jsonl",
 		`{"timestamp":"2026-10-03T07:00:00Z","type":"session_meta","payload":{"id":"session",`+
+			`"git":{"branch":"feature/demo","repository_url":"https://example.org/team/app.git"},`+
 			`"cwd":"/workspace/original","source":"cli","cli_version":"0.159.0"}}`,
 		`{"timestamp":"2026-10-03T07:00:30Z","type":"turn_context","payload":{"cwd":"/workspace/worktree",`+
 			`"model":"gpt-5.5"}}`,
@@ -1115,6 +1118,8 @@ func TestCodexParse_RelativePatchPathUsesTurnContextCwd(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, filepath.Join("/workspace/worktree", "demo.txt"), got[0].Entity)
+	assert.Equal(t, "feature/demo", got[0].BranchAlternate)
+	assert.Equal(t, "app", got[0].ProjectAlternate)
 }
 
 func TestCodexParse_PatchProjectFallsBackToTurnContextCwd(t *testing.T) {
