@@ -721,6 +721,129 @@ func TestAntigravitySQLiteStepsBudgetExhaustionRetriesBatch(t *testing.T) {
 	assert.Zero(t, budget3.bytes)
 }
 
+func TestAntigravitySQLiteMidBatchStepsBudgetProgress(t *testing.T) {
+	fileEntities := func(hh Heartbeats) []string {
+		var files []string
+
+		for _, h := range hh {
+			if h.EntityType == heartbeat.FileType {
+				files = append(files, h.Entity)
+			}
+		}
+
+		return files
+	}
+
+	t.Run("prefix progress on mid-batch step exhaustion", func(t *testing.T) {
+		home := updateTestHome(t)
+		path := filepath.Join(home, ".gemini", "antigravity", "conversations", "session.db")
+		db := updateDB(t, path)
+		updateSQL(t, db, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
+		updateSQL(t, db, `CREATE TABLE steps(idx INTEGER, metadata BLOB);`)
+
+		row1 := encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:00:00Z", 10, 1, 1)
+		row2 := encodeAntigravityGenRow("resp-2", "gemini-2.5-pro", "2026-09-20T10:01:00Z", 20, 2, 2)
+		row3 := encodeAntigravityGenRow("resp-3", "gemini-2.5-pro", "2026-09-20T10:02:00Z", 30, 3, 3)
+
+		step1 := encodeAntigravityToolStep(t, "read_file", map[string]any{"Path": "/workspace/one.go"})
+		step2 := encodeAntigravityToolStep(t, "write_file", map[string]any{
+			"Path":    "/workspace/two.go",
+			"Content": strings.Repeat("a", 512),
+		})
+		step3 := encodeAntigravityToolStep(t, "read_file", map[string]any{"Path": "/workspace/three.go"})
+
+		updateSQL(t, db, `INSERT INTO gen_metadata VALUES(1, ?), (2, ?), (3, ?)`, row1, row2, row3)
+		updateSQL(t, db, `INSERT INTO steps VALUES(1, ?), (2, ?), (3, ?)`, step1, step2, step3)
+		require.NoError(t, db.Close())
+
+		// Fit all three gen_metadata rows plus step1 so step2 exhausts the budget mid-batch.
+		allowed := int64(len(row1) + len(row2) + len(row3) + len(step1))
+		ctx1, _ := antigravityBudgetCtx(t, aiSQLiteByteLimit-allowed)
+
+		hh, err := (Gemini{}).antigravitySQLite(ctx1, home)
+		require.NoError(t, err)
+		assert.EqualValues(t, 10, updateTotals(hh).input)
+		assert.Equal(t, []string{"/workspace/one.go"}, fileEntities(hh))
+
+		cursorPath, err := aiSQLiteCursorPath(t.Context(), (Gemini{}).Name(), path, "antigravity")
+		require.NoError(t, err)
+
+		cursor, err := readAntigravitySQLiteCursor(t.Context(), cursorPath)
+		require.NoError(t, err)
+		assert.True(t, cursor.Pending)
+		require.NotNil(t, cursor.LastIdx)
+		assert.EqualValues(t, 1, *cursor.LastIdx)
+
+		ctx2, budget2 := antigravityBudgetCtx(t, 0)
+		hh, err = (Gemini{}).antigravitySQLite(ctx2, home)
+		require.NoError(t, err)
+		assert.EqualValues(t, 50, updateTotals(hh).input)
+		assert.Equal(t, []string{"/workspace/two.go", "/workspace/three.go"}, fileEntities(hh))
+		assert.EqualValues(t, len(row2)+len(row3)+len(step2)+len(step3), budget2.bytes)
+
+		ctx3, budget3 := antigravityBudgetCtx(t, 0)
+		hh, err = (Gemini{}).antigravitySQLite(ctx3, home)
+		require.NoError(t, err)
+		assert.Empty(t, hh)
+		assert.Zero(t, budget3.bytes)
+	})
+
+	t.Run("gen_metadata budget cap leaves headroom for steps", func(t *testing.T) {
+		home := updateTestHome(t)
+		path := filepath.Join(home, ".gemini", "antigravity", "conversations", "session.db")
+		db := updateDB(t, path)
+		updateSQL(t, db, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
+		updateSQL(t, db, `CREATE TABLE steps(idx INTEGER, metadata BLOB);`)
+
+		row1 := encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:00:00Z", 10, 1, 1)
+		row2 := encodeAntigravityGenRow(
+			"resp-2", "gemini-2.5-pro-"+strings.Repeat("x", 256), "2026-09-20T10:01:00Z", 20, 2, 2,
+		)
+		row3 := encodeAntigravityGenRow("resp-3", "gemini-2.5-pro", "2026-09-20T10:02:00Z", 30, 3, 3)
+
+		step1 := encodeAntigravityToolStep(t, "read_file", map[string]any{"Path": "/workspace/one.go"})
+		step2 := encodeAntigravityToolStep(t, "read_file", map[string]any{"Path": "/workspace/two.go"})
+		step3 := encodeAntigravityToolStep(t, "read_file", map[string]any{"Path": "/workspace/three.go"})
+
+		require.Greater(t, len(row2), len(step1))
+
+		updateSQL(t, db, `INSERT INTO gen_metadata VALUES(1, ?), (2, ?), (3, ?)`, row1, row2, row3)
+		updateSQL(t, db, `INSERT INTO steps VALUES(1, ?), (2, ?), (3, ?)`, step1, step2, step3)
+		require.NoError(t, db.Close())
+
+		// Allow only row1 + step1 so scanning row2 stops early and leaves headroom for step1.
+		allowed := int64(len(row1) + len(step1))
+		ctx1, _ := antigravityBudgetCtx(t, aiSQLiteByteLimit-allowed)
+
+		hh, err := (Gemini{}).antigravitySQLite(ctx1, home)
+		require.NoError(t, err)
+		assert.EqualValues(t, 10, updateTotals(hh).input)
+		assert.Equal(t, []string{"/workspace/one.go"}, fileEntities(hh))
+
+		cursorPath, err := aiSQLiteCursorPath(t.Context(), (Gemini{}).Name(), path, "antigravity")
+		require.NoError(t, err)
+
+		cursor, err := readAntigravitySQLiteCursor(t.Context(), cursorPath)
+		require.NoError(t, err)
+		assert.True(t, cursor.Pending)
+		require.NotNil(t, cursor.LastIdx)
+		assert.EqualValues(t, 1, *cursor.LastIdx)
+
+		ctx2, budget2 := antigravityBudgetCtx(t, 0)
+		hh, err = (Gemini{}).antigravitySQLite(ctx2, home)
+		require.NoError(t, err)
+		assert.EqualValues(t, 50, updateTotals(hh).input)
+		assert.Equal(t, []string{"/workspace/two.go", "/workspace/three.go"}, fileEntities(hh))
+		assert.EqualValues(t, len(row2)+len(row3)+len(step2)+len(step3), budget2.bytes)
+
+		ctx3, budget3 := antigravityBudgetCtx(t, 0)
+		hh, err = (Gemini{}).antigravitySQLite(ctx3, home)
+		require.NoError(t, err)
+		assert.Empty(t, hh)
+		assert.Zero(t, budget3.bytes)
+	})
+}
+
 func TestAntigravitySQLiteSkipsCorruptDB(t *testing.T) {
 	home := updateTestHome(t)
 	corruptPath := filepath.Join(home, ".gemini", "antigravity", "conversations", "a-corrupt.db")

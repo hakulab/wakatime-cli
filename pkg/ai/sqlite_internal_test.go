@@ -534,20 +534,9 @@ func TestGenericAISQLiteStopsOnByteBudgetAcrossTablesAndDBs(t *testing.T) {
 	path1 := filepath.Join(dir, "a-first.sqlite")
 	path2 := filepath.Join(dir, "b-second.sqlite")
 
-	openFixture := func(path string) *sql.DB {
-		db, err := sql.Open("sqlite", path)
-		require.NoError(t, err)
-		db.SetMaxOpenConns(1)
-		_, err = db.Exec("PRAGMA synchronous = OFF")
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, db.Close()) })
-
-		return db
-	}
-
 	payload := `{"timestamp":"2026-09-06T12:00:00Z","input_tokens":10}`
 
-	db1 := openFixture(path1)
+	db1 := updateDB(t, path1)
 	_, err := db1.Exec(`
 		CREATE TABLE first (payload TEXT);
 		CREATE TABLE second (payload TEXT);
@@ -560,7 +549,7 @@ func TestGenericAISQLiteStopsOnByteBudgetAcrossTablesAndDBs(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	db2 := openFixture(path2)
+	db2 := updateDB(t, path2)
 	_, err = db2.Exec(`CREATE TABLE events (payload TEXT)`)
 	require.NoError(t, err)
 	_, err = db2.Exec(`INSERT INTO events VALUES (?)`, payload)

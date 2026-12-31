@@ -31,7 +31,7 @@ type antigravitySQLiteCursor struct {
 	LastIdx     *int64    `json:"last_idx,omitempty"`
 	Fingerprint string    `json:"fingerprint,omitempty"`
 	Pending     bool      `json:"pending,omitempty"`
-	LastStamp   time.Time `json:"last_stamp,omitempty"`
+	LastStamp   time.Time `json:"last_stamp,omitzero"`
 	SeenIDs     []string  `json:"seen_ids,omitempty"`
 	SeenSteps   []uint64  `json:"seen_steps,omitempty"`
 }
@@ -454,22 +454,25 @@ func (g Gemini) parseAntigravityBatches(
 	)
 
 	for cursor.Pending {
-		batch, batchErr := antigravityGenBatch(ctx, db, cursor.LastIdx)
-		decoded, neededSteps := antigravityPrepareBatch(batch, cursor.Cutoff, clock, seenIDs, seenSteps)
-
-		var batchSteps map[uint64][]byte
-
-		if hasSteps && len(neededSteps) > 0 {
-			var err error
-
-			batchSteps, err = antigravityFetchSteps(ctx, db, neededSteps)
-			if err != nil {
-				parseErr = err
-				break
-			}
-		}
+		batch, hasMore, batchErr := antigravityGenBatch(ctx, db, cursor.LastIdx)
+		decoded := antigravityPrepareBatch(batch, cursor.Cutoff, clock, seenIDs)
 
 		for _, row := range decoded {
+			var rowSteps map[uint64][]byte
+
+			if row.hasUsage && row.qualifies && hasSteps && len(row.stepIndices) > 0 {
+				unseenSteps := antigravityUnseenSteps(row.stepIndices, seenSteps)
+				if len(unseenSteps) > 0 {
+					var err error
+
+					rowSteps, err = antigravityFetchSteps(ctx, db, unseenSteps)
+					if err != nil {
+						parseErr = err
+						break
+					}
+				}
+			}
+
 			if row.hasUsage {
 				seenIDs[row.id] = true
 				if row.rawID != "" {
@@ -481,7 +484,7 @@ func (g Gemini) parseAntigravityBatches(
 				}
 
 				if row.qualifies {
-					emitted, newSteps := g.antigravityRow(transcript, row, batchSteps, seenSteps)
+					emitted, newSteps := g.antigravityRow(transcript, row, rowSteps, seenSteps)
 					result = append(result, emitted...)
 					cursor.SeenSteps = append(cursor.SeenSteps, newSteps...)
 				}
@@ -491,12 +494,16 @@ func (g Gemini) parseAntigravityBatches(
 			cursor.LastIdx = &idx
 		}
 
+		if parseErr != nil {
+			break
+		}
+
 		if batchErr != nil {
 			parseErr = batchErr
 			break
 		}
 
-		if len(batch) < antigravitySQLiteBatchSize {
+		if !hasMore {
 			cursor.Pending = false
 			break
 		}
@@ -523,7 +530,9 @@ func (g Gemini) parseAntigravityBatches(
 	return result, parseErr
 }
 
-func antigravityGenBatch(ctx context.Context, db *sql.DB, lastIdx *int64) ([]antigravityGenRow, error) {
+func antigravityGenBatch(ctx context.Context, db *sql.DB, lastIdx *int64) ([]antigravityGenRow, bool, error) {
+	limit := antigravitySQLiteBatchSize + 1
+
 	var (
 		rows *sql.Rows
 		err  error
@@ -533,24 +542,35 @@ func antigravityGenBatch(ctx context.Context, db *sql.DB, lastIdx *int64) ([]ant
 		rows, err = db.QueryContext(
 			ctx,
 			`SELECT idx, data FROM gen_metadata ORDER BY idx LIMIT ?`,
-			antigravitySQLiteBatchSize,
+			limit,
 		)
 	} else {
 		rows, err = db.QueryContext(
 			ctx,
 			`SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx LIMIT ?`,
 			*lastIdx,
-			antigravitySQLiteBatchSize,
+			limit,
 		)
 	}
 
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 
-	var batch []antigravityGenRow
+	budget, _ := ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget)
+
+	var (
+		batch      []antigravityGenRow
+		batchBytes int64
+		hasMore    bool
+	)
 
 	for rows.Next() {
+		if len(batch) == antigravitySQLiteBatchSize {
+			hasMore = true
+			break
+		}
+
 		var (
 			idx int64
 			raw []byte
@@ -558,13 +578,22 @@ func antigravityGenBatch(ctx context.Context, db *sql.DB, lastIdx *int64) ([]ant
 
 		if err := rows.Scan(&idx, &raw); err != nil {
 			_ = rows.Close()
-			return batch, err
+			return batch, true, err
+		}
+
+		rowBytes := int64(len(raw))
+		if len(batch) > 0 && (batchBytes+rowBytes > aiSQLiteByteLimit/4 ||
+			(budget != nil && budget.bytes+rowBytes > aiSQLiteByteLimit)) {
+			hasMore = true
+			break
 		}
 
 		if err := aiSQLiteRead(ctx, string(raw)); err != nil {
 			_ = rows.Close()
-			return batch, err
+			return batch, true, err
 		}
+
+		batchBytes += rowBytes
 
 		batch = append(batch, antigravityGenRow{idx: idx, raw: raw})
 	}
@@ -572,7 +601,7 @@ func antigravityGenBatch(ctx context.Context, db *sql.DB, lastIdx *int64) ([]ant
 	err = rows.Err()
 	_ = rows.Close()
 
-	return batch, err
+	return batch, hasMore, err
 }
 
 func antigravityPrepareBatch(
@@ -580,13 +609,9 @@ func antigravityPrepareBatch(
 	cutoff time.Time,
 	clock *transcriptClock,
 	seenIDs map[string]bool,
-	seenSteps map[uint64]bool,
-) ([]antigravityDecodedRow, []uint64) {
+) []antigravityDecodedRow {
 	decoded := make([]antigravityDecodedRow, len(batch))
 	batchSeenIDs := make(map[string]bool, len(batch))
-	neededSet := make(map[uint64]bool)
-
-	var neededSteps []uint64
 
 	for i, row := range batch {
 		entry := antigravityDecodedRow{idx: row.idx}
@@ -625,19 +650,34 @@ func antigravityPrepareBatch(
 		if timestampAtOrAfterCutoff(stamp, cutoff) {
 			entry.qualifies = true
 			entry.stepIndices = antigravityStepIndices(root)
-
-			for _, stepIdx := range entry.stepIndices {
-				if !seenSteps[stepIdx] && !neededSet[stepIdx] {
-					neededSet[stepIdx] = true
-					neededSteps = append(neededSteps, stepIdx)
-				}
-			}
 		}
 
 		decoded[i] = entry
 	}
 
-	return decoded, neededSteps
+	return decoded
+}
+
+func antigravityUnseenSteps(stepIndices []uint64, seenSteps map[uint64]bool) []uint64 {
+	var (
+		unseen []uint64
+		added  map[uint64]bool
+	)
+
+	for _, stepIdx := range stepIndices {
+		if seenSteps[stepIdx] || added[stepIdx] {
+			continue
+		}
+
+		if added == nil {
+			added = make(map[uint64]bool, len(stepIndices))
+		}
+
+		added[stepIdx] = true
+		unseen = append(unseen, stepIdx)
+	}
+
+	return unseen
 }
 
 func antigravityFetchSteps(ctx context.Context, db *sql.DB, indices []uint64) (map[uint64][]byte, error) {
