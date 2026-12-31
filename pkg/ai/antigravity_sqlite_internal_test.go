@@ -971,6 +971,7 @@ func TestAntigravityFetchStepsSkipsOverflowIndices(t *testing.T) {
 
 	step1 := encodeAntigravityToolStep(t, "read_file", map[string]any{"Path": "/workspace/one.go"})
 	updateSQL(t, db, `INSERT INTO steps VALUES(1, ?)`, step1)
+	updateSQL(t, db, `INSERT INTO steps VALUES(?, ?)`, int64(math.MinInt64), []byte("sentinel"))
 
 	got, err := antigravityFetchSteps(t.Context(), db, []uint64{math.MaxInt64 + 1})
 	require.NoError(t, err)
@@ -978,8 +979,7 @@ func TestAntigravityFetchStepsSkipsOverflowIndices(t *testing.T) {
 
 	got, err = antigravityFetchSteps(t.Context(), db, []uint64{math.MaxInt64 + 1, 1})
 	require.NoError(t, err)
-	require.Contains(t, got, uint64(1))
-	assert.Equal(t, step1, got[1])
+	assert.Equal(t, map[uint64][]byte{1: step1}, got)
 }
 
 func TestAntigravitySQLiteTieBreaksEqualModTimeByPath(t *testing.T) {
@@ -1074,8 +1074,9 @@ func TestAntigravitySQLiteErrorPaths(t *testing.T) {
 				sql:  `CREATE TABLE gen_metadata(idx INTEGER); INSERT INTO gen_metadata VALUES(1);`,
 			},
 			{
-				name: "non-integer idx value",
-				sql:  `CREATE TABLE gen_metadata(idx TEXT, data BLOB); INSERT INTO gen_metadata VALUES('bad', X'01');`,
+				name: "null idx value",
+				sql: `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);
+					INSERT INTO gen_metadata VALUES(NULL, X'01'), (1, X'01');`,
 			},
 		}
 

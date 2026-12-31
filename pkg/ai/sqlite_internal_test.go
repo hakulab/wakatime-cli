@@ -92,13 +92,11 @@ func TestGenericAISQLitePropagatesCancellation(t *testing.T) {
 
 type cancelOnBudgetLookupCtx struct {
 	context.Context
-	cancel   context.CancelFunc
-	canceled bool
+	cancel context.CancelFunc
 }
 
-func (c *cancelOnBudgetLookupCtx) Value(key any) any {
-	if _, ok := key.(aiSQLiteBudgetKey); ok && !c.canceled {
-		c.canceled = true
+func (c cancelOnBudgetLookupCtx) Value(key any) any {
+	if _, ok := key.(aiSQLiteBudgetKey); ok {
 		c.cancel()
 	}
 
@@ -117,7 +115,7 @@ func TestGenericAISQLiteDBPropagatesMidScanCancellation(t *testing.T) {
 	baseCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	ctx := &cancelOnBudgetLookupCtx{Context: baseCtx, cancel: cancel}
+	ctx := cancelOnBudgetLookupCtx{Context: baseCtx, cancel: cancel}
 
 	got, err := parseGenericAISQLiteDB(ctx, genericAIProvider{parser: ZCode{}}, path)
 	require.ErrorIs(t, err, context.Canceled)
