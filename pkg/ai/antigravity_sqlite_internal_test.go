@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -879,4 +880,262 @@ func TestAntigravitySQLitePropagatesCancellation(t *testing.T) {
 	hh, err := (Gemini{}).antigravitySQLite(ctx, home)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, hh)
+}
+
+func TestAntigravityRowModelAndTokenFallbacks(t *testing.T) {
+	stamp := time.Date(2026, 9, 20, 10, 0, 0, 0, time.UTC)
+	transcript := antigravityTranscript{
+		sessionID:        "session-1",
+		entityName:       "Antigravity",
+		userAgentProduct: "antigravity/unknown",
+	}
+
+	modelEnumPair := append(
+		updateProtoBytes(1, []byte("model_enum")),
+		updateProtoBytes(2, []byte("gemini-2.5-flash"))...,
+	)
+	otherPair := append(
+		updateProtoBytes(1, []byte("other_key")),
+		updateProtoBytes(2, []byte("ignored-value"))...,
+	)
+
+	tests := []struct {
+		name          string
+		chat          []byte
+		usage         []byte
+		wantLen       int
+		wantUserAgent string
+		wantInput     int64
+		wantOutput    int64
+	}{
+		{
+			name:          "model from chat field 21 and token fallbacks",
+			chat:          updateProtoBytes(21, []byte("gemini-2.5-pro")),
+			usage:         append(updateProtoInt(1, 40), append(updateProtoInt(9, 12), updateProtoInt(10, 8)...)...),
+			wantLen:       1,
+			wantUserAgent: "gemini/2.5-pro antigravity/unknown",
+			wantInput:     40,
+			wantOutput:    20,
+		},
+		{
+			name: "model from chat field 20 model_enum pair",
+			chat: append(
+				updateProtoBytes(20, otherPair),
+				updateProtoBytes(20, modelEnumPair)...,
+			),
+			usage:         append(updateProtoInt(2, 15), updateProtoInt(3, 5)...),
+			wantLen:       1,
+			wantUserAgent: "gemini/2.5-flash antigravity/unknown",
+			wantInput:     15,
+			wantOutput:    5,
+		},
+		{
+			name:    "token overflow returns no heartbeats",
+			chat:    updateProtoBytes(19, []byte("gemini-2.5-pro")),
+			usage:   append(updateProtoInt(2, (1<<62)+1), updateProtoInt(3, 5)...),
+			wantLen: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			row := antigravityDecodedRow{
+				idx:       1,
+				chat:      antigravityProto(tc.chat),
+				usage:     antigravityProto(tc.usage),
+				stamp:     stamp,
+				hasUsage:  true,
+				qualifies: true,
+			}
+
+			got, newSteps := (Gemini{}).antigravityRow(transcript, row, nil, map[uint64]bool{})
+			assert.Empty(t, newSteps)
+			require.Len(t, got, tc.wantLen)
+
+			if tc.wantLen == 0 {
+				return
+			}
+
+			assert.Equal(t, tc.wantUserAgent, got[0].UserAgent)
+			assert.Equal(t, tc.wantInput, got[0].AIInputTokens)
+			assert.Equal(t, tc.wantOutput, got[0].AIOutputTokens)
+		})
+	}
+}
+
+func TestAntigravityFetchStepsSkipsOverflowIndices(t *testing.T) {
+	home := updateTestHome(t)
+	path := filepath.Join(home, ".gemini", "antigravity", "conversations", "session.db")
+	db := updateDB(t, path)
+	updateSQL(t, db, `CREATE TABLE steps(idx INTEGER, metadata BLOB);`)
+
+	step1 := encodeAntigravityToolStep(t, "read_file", map[string]any{"Path": "/workspace/one.go"})
+	updateSQL(t, db, `INSERT INTO steps VALUES(1, ?)`, step1)
+
+	got, err := antigravityFetchSteps(t.Context(), db, []uint64{math.MaxInt64 + 1})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	got, err = antigravityFetchSteps(t.Context(), db, []uint64{math.MaxInt64 + 1, 1})
+	require.NoError(t, err)
+	require.Contains(t, got, uint64(1))
+	assert.Equal(t, step1, got[1])
+}
+
+func TestAntigravitySQLiteTieBreaksEqualModTimeByPath(t *testing.T) {
+	home := updateTestHome(t)
+	firstPath := filepath.Join(home, ".gemini", "antigravity", "conversations", "a-first.db")
+	secondPath := filepath.Join(home, ".gemini", "antigravity", "conversations", "z-second.db")
+
+	firstRow := encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:00:00Z", 11, 1)
+	secondRow := encodeAntigravityGenRow("resp-2", "gemini-2.5-pro", "2026-09-20T10:00:00Z", 22, 2)
+
+	db1 := updateDB(t, firstPath)
+	updateSQL(t, db1, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
+	updateSQL(t, db1, `INSERT INTO gen_metadata VALUES(1, ?)`, firstRow)
+	require.NoError(t, db1.Close())
+
+	db2 := updateDB(t, secondPath)
+	updateSQL(t, db2, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
+	updateSQL(t, db2, `INSERT INTO gen_metadata VALUES(1, ?)`, secondRow)
+	require.NoError(t, db2.Close())
+
+	sameTime := time.Date(2026, 9, 20, 10, 0, 0, 0, time.UTC)
+	require.NoError(t, os.Chtimes(firstPath, sameTime, sameTime))
+	require.NoError(t, os.Chtimes(secondPath, sameTime, sameTime))
+
+	ctx, _ := antigravityBudgetCtx(t, aiSQLiteByteLimit-int64(len(firstRow)))
+
+	hh, err := (Gemini{}).antigravitySQLite(ctx, home)
+	require.NoError(t, err)
+	require.Len(t, hh, 1)
+	assert.EqualValues(t, 11, hh[0].AIInputTokens)
+}
+
+func TestAntigravitySQLiteErrorPaths(t *testing.T) {
+	t.Run("cursor directory is a regular file", func(t *testing.T) {
+		home := updateTestHome(t)
+		cursorDir := filepath.Join(os.Getenv("WAKATIME_HOME"), "ai-sqlite")
+		require.NoError(t, os.WriteFile(cursorDir, []byte("not a dir"), 0o600))
+
+		hh, err := (Gemini{}).antigravitySQLite(t.Context(), home)
+		require.Error(t, err)
+		assert.Nil(t, hh)
+	})
+
+	t.Run("missing database file", func(t *testing.T) {
+		home := updateTestHome(t)
+		transcript := antigravityTranscript{
+			path:             filepath.Join(home, ".gemini", "antigravity", "conversations", "missing.db"),
+			sessionID:        "missing",
+			entityName:       "Antigravity",
+			userAgentProduct: "antigravity/unknown",
+		}
+
+		hh, err := (Gemini{}).parseAntigravityDB(t.Context(), transcript)
+		require.Error(t, err)
+		assert.Nil(t, hh)
+	})
+
+	t.Run("cursor path is a directory", func(t *testing.T) {
+		home := updateTestHome(t)
+		path := filepath.Join(home, ".gemini", "antigravity", "conversations", "session.db")
+		db := updateDB(t, path)
+		updateSQL(t, db, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
+		require.NoError(t, db.Close())
+
+		cursorPath, err := aiSQLiteCursorPath(t.Context(), (Gemini{}).Name(), path, "antigravity")
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(cursorPath, 0o700))
+
+		transcript := antigravityTranscript{
+			path:             path,
+			sessionID:        "session",
+			entityName:       "Antigravity",
+			userAgentProduct: "antigravity/unknown",
+		}
+
+		hh, err := (Gemini{}).parseAntigravityDB(t.Context(), transcript)
+		require.Error(t, err)
+		assert.Nil(t, hh)
+	})
+
+	t.Run("malformed gen_metadata schema", func(t *testing.T) {
+		cases := []struct {
+			name string
+			sql  string
+		}{
+			{
+				name: "missing idx column",
+				sql:  `CREATE TABLE gen_metadata(other INTEGER);`,
+			},
+			{
+				name: "missing data column",
+				sql:  `CREATE TABLE gen_metadata(idx INTEGER); INSERT INTO gen_metadata VALUES(1);`,
+			},
+			{
+				name: "non-integer idx value",
+				sql:  `CREATE TABLE gen_metadata(idx TEXT, data BLOB); INSERT INTO gen_metadata VALUES('bad', X'01');`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				home := updateTestHome(t)
+				path := filepath.Join(home, ".gemini", "antigravity", "conversations", "session.db")
+				db := updateDB(t, path)
+				updateSQL(t, db, tc.sql)
+				require.NoError(t, db.Close())
+
+				transcript := antigravityTranscript{
+					path:             path,
+					sessionID:        "session",
+					entityName:       "Antigravity",
+					userAgentProduct: "antigravity/unknown",
+				}
+
+				hh, err := (Gemini{}).parseAntigravityDB(t.Context(), transcript)
+				require.Error(t, err)
+				assert.Empty(t, hh)
+			})
+		}
+	})
+
+	t.Run("cursor save error returns error or preserves parse error", func(t *testing.T) {
+		home := updateTestHome(t)
+		path := filepath.Join(home, ".gemini", "antigravity", "conversations", "session.db")
+		db := updateDB(t, path)
+		updateSQL(t, db, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
+
+		row := encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:00:00Z", 10, 1)
+		updateSQL(t, db, `INSERT INTO gen_metadata VALUES(1, ?)`, row)
+
+		blocker := filepath.Join(t.TempDir(), "blocker")
+		require.NoError(t, os.WriteFile(blocker, []byte("file"), 0o600))
+
+		badCursorPath := filepath.Join(blocker, "cursor.json")
+		clock, err := newTranscriptClock(t.Context(), path)
+		require.NoError(t, err)
+
+		transcript := antigravityTranscript{
+			path:             path,
+			sessionID:        "session",
+			entityName:       "Antigravity",
+			userAgentProduct: "antigravity/unknown",
+		}
+		cursor := antigravitySQLiteCursor{
+			Version: antigravitySQLiteCursorVersion,
+			Pending: true,
+		}
+
+		hh, err := (Gemini{}).parseAntigravityBatches(t.Context(), db, transcript, badCursorPath, false, clock, cursor)
+		require.Error(t, err)
+		require.Len(t, hh, 1)
+
+		budgetCtx, _ := antigravityBudgetCtx(t, aiSQLiteByteLimit)
+
+		hh, err = (Gemini{}).parseAntigravityBatches(budgetCtx, db, transcript, badCursorPath, false, clock, cursor)
+		require.ErrorIs(t, err, errAISQLiteByteBudget)
+		assert.Empty(t, hh)
+	})
 }

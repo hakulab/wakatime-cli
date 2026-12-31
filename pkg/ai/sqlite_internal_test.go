@@ -90,6 +90,41 @@ func TestGenericAISQLitePropagatesCancellation(t *testing.T) {
 	assert.Nil(t, got)
 }
 
+type cancelOnBudgetLookupCtx struct {
+	context.Context
+	cancel   context.CancelFunc
+	canceled bool
+}
+
+func (c *cancelOnBudgetLookupCtx) Value(key any) any {
+	if _, ok := key.(aiSQLiteBudgetKey); ok && !c.canceled {
+		c.canceled = true
+		c.cancel()
+	}
+
+	return c.Context.Value(key)
+}
+
+func TestGenericAISQLiteDBPropagatesMidScanCancellation(t *testing.T) {
+	db, path := sqliteTestDB(t)
+	_, err := db.Exec(`CREATE TABLE events (payload TEXT)`)
+	require.NoError(t, err)
+
+	payload := `{"timestamp":"2026-09-06T12:00:00Z","session_id":"s","input_tokens":10}`
+	_, err = db.Exec(`INSERT INTO events VALUES (?), (?)`, payload, payload)
+	require.NoError(t, err)
+
+	baseCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	ctx := &cancelOnBudgetLookupCtx{Context: baseCtx, cancel: cancel}
+
+	got, err := parseGenericAISQLiteDB(ctx, genericAIProvider{parser: ZCode{}}, path)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, got, 1)
+	assert.Equal(t, int64(10), got[0].AIInputTokens)
+}
+
 func TestGenericAISQLiteCursorResumesAfterBudget(t *testing.T) {
 	db, path := sqliteTestDB(t)
 	_, err := db.Exec(`CREATE TABLE events (payload TEXT)`)
