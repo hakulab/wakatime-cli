@@ -250,12 +250,16 @@ func antigravityCursorFiles(ctx context.Context) (map[string]struct{}, error) {
 		return nil, err
 	}
 
-	entries, err := os.ReadDir(filepath.Join(dir, "ai-sqlite"))
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
+	cursorDir := filepath.Join(dir, "ai-sqlite")
 
+	entries, err := os.ReadDir(cursorDir)
 	if err != nil {
+		// On Windows, ReadDir on a regular file returns ENOTDIR (ERROR_PATH_NOT_FOUND), which
+		// satisfies os.IsNotExist, so stat the path to distinguish a missing directory.
+		if _, statErr := os.Stat(cursorDir); os.IsNotExist(statErr) {
+			return nil, nil
+		}
+
 		return nil, err
 	}
 
