@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,7 +70,7 @@ func TestAntigravitySQLiteModifiedAfter(t *testing.T) {
 							require.NoError(t, os.Chtimes(path+"-wal", recent, recent))
 						}
 
-						// Leave only 1 KiB to prove historical payloads never consume the shared budget.
+						// Leave only 1 KiB to prove historical payloads never consume the SQLite budget.
 						budget := &aiSQLiteBudget{bytes: aiSQLiteByteLimit - 1024}
 						ctx := context.WithValue(t.Context(), aiSQLiteBudgetKey{}, budget)
 
@@ -203,12 +204,11 @@ func TestAntigravityTools(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			root := []antigravityProtoField{{number: 2, value: 1}}
 			steps := map[uint64][]byte{
 				1: encodeAntigravityToolStep(t, tc.toolName, tc.args),
 			}
 
-			got, _ := (Gemini{}).antigravityTools(transcript, root, steps, event, map[uint64]bool{})
+			got, _ := (Gemini{}).antigravityTools(transcript, []uint64{1}, steps, event, map[uint64]bool{})
 			require.Len(t, got, 2)
 			assert.Equal(t, heartbeat.FileType, got[1].EntityType)
 			assert.Equal(t, tc.wantEntity, got[1].Entity)
@@ -369,7 +369,6 @@ func TestAntigravitySQLiteRewindResetsCursor(t *testing.T) {
 	require.Len(t, hh, 1)
 	assert.EqualValues(t, 50, hh[0].AIInputTokens)
 
-	// Rewinding After before cursor.Cutoff resets the cursor and re-emits older rows.
 	hh, err = (Gemini{After: t1}).antigravitySQLite(t.Context(), home)
 	require.NoError(t, err)
 	require.Len(t, hh, 2)
@@ -380,26 +379,71 @@ func TestAntigravitySQLiteTruncationResetsCursor(t *testing.T) {
 	home := updateTestHome(t)
 	path := filepath.Join(home, ".gemini", "antigravity", "conversations", "session.db")
 	db := updateDB(t, path)
-	updateSQL(t, db, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
+	updateSQL(t, db, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB); CREATE TABLE steps(idx INTEGER, metadata BLOB);`)
 	updateSQL(t, db, `INSERT INTO gen_metadata VALUES(1, ?), (2, ?), (3, ?)`,
-		encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:00:00Z", 10, 1),
+		encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:00:00Z", 10, 1, 1),
 		encodeAntigravityGenRow("resp-2", "gemini-2.5-pro", "2026-09-20T10:01:00Z", 20, 2),
 		encodeAntigravityGenRow("resp-3", "gemini-2.5-pro", "2026-09-20T10:02:00Z", 30, 3),
 	)
+	updateSQL(t, db, `INSERT INTO steps VALUES(1, ?)`,
+		encodeAntigravityToolStep(t, "read_file", map[string]any{"Path": "/workspace/one.go"}))
 
 	hh, err := (Gemini{}).antigravitySQLite(t.Context(), home)
 	require.NoError(t, err)
-	require.Len(t, hh, 3)
+	assert.EqualValues(t, 60, updateTotals(hh).input)
 
-	// Truncate and recreate with a smaller MAX(idx) and reused response ID.
+	// Syncing while gen_metadata is empty must clear seen IDs and steps.
 	updateSQL(t, db, `DELETE FROM gen_metadata`)
-	updateSQL(t, db, `INSERT INTO gen_metadata VALUES(1, ?)`,
-		encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:05:00Z", 77, 7))
 
 	hh, err = (Gemini{}).antigravitySQLite(t.Context(), home)
 	require.NoError(t, err)
-	require.Len(t, hh, 1)
-	assert.EqualValues(t, 77, hh[0].AIInputTokens)
+	assert.Empty(t, hh)
+
+	updateSQL(t, db, `INSERT INTO gen_metadata VALUES(1, ?), (2, ?)`,
+		encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:05:00Z", 77, 7, 1),
+		encodeAntigravityGenRow("resp-2", "gemini-2.5-pro", "2026-09-20T10:06:00Z", 11, 1),
+	)
+
+	hh, err = (Gemini{}).antigravitySQLite(t.Context(), home)
+	require.NoError(t, err)
+	assert.EqualValues(t, 88, updateTotals(hh).input)
+
+	var files []string
+
+	for _, h := range hh {
+		if h.EntityType == heartbeat.FileType {
+			files = append(files, h.Entity)
+		}
+	}
+
+	assert.Equal(t, []string{"/workspace/one.go"}, files)
+
+	// Shrinking MAX(idx) directly without an empty sync must also reset progress.
+	updateSQL(t, db, `DELETE FROM gen_metadata`)
+	updateSQL(t, db, `INSERT INTO gen_metadata VALUES(1, ?)`,
+		encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:07:00Z", 99, 9, 1))
+
+	hh, err = (Gemini{}).antigravitySQLite(t.Context(), home)
+	require.NoError(t, err)
+	assert.EqualValues(t, 99, updateTotals(hh).input)
+}
+
+func TestAntigravitySQLiteWithoutGenMetadata(t *testing.T) {
+	home := updateTestHome(t)
+	path := filepath.Join(home, ".gemini", "antigravity", "conversations", "session.db")
+	db := updateDB(t, path)
+	updateSQL(t, db, `CREATE TABLE other(id INTEGER)`)
+	require.NoError(t, db.Close())
+
+	hh, err := (Gemini{}).antigravitySQLite(t.Context(), home)
+	require.NoError(t, err)
+	assert.Empty(t, hh)
+
+	ctx, budget := antigravityBudgetCtx(t, 0)
+	hh, err = (Gemini{}).antigravitySQLite(ctx, home)
+	require.NoError(t, err)
+	assert.Empty(t, hh)
+	assert.Zero(t, budget.bytes)
 }
 
 func TestAntigravitySQLiteZeroIndexHandled(t *testing.T) {
@@ -415,8 +459,10 @@ func TestAntigravitySQLiteZeroIndexHandled(t *testing.T) {
 	require.Len(t, hh, 1)
 	assert.EqualValues(t, 42, hh[0].AIInputTokens)
 
-	updateSQL(t, db, `INSERT INTO gen_metadata VALUES(1, ?)`,
-		encodeAntigravityGenRow("", "gemini-2.5-pro", "2026-09-20T10:01:00Z", 84, 8))
+	updateSQL(t, db, `INSERT INTO gen_metadata VALUES(1, ?), (2, ?)`,
+		encodeAntigravityGenRow("", "gemini-2.5-pro", "2026-09-20T10:01:00Z", 84, 8),
+		[]byte("no-usage"),
+	)
 
 	hh, err = (Gemini{}).antigravitySQLite(t.Context(), home)
 	require.NoError(t, err)
@@ -438,7 +484,6 @@ func TestAntigravitySQLiteClockPreviousContinuity(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, hh, 1)
 
-	// Append an unstamped row and bump mtime far into the future.
 	updateSQL(t, db, `INSERT INTO gen_metadata VALUES(2, ?)`,
 		encodeAntigravityGenRow("resp-2", "gemini-2.5-pro", "", 20, 2))
 
@@ -467,7 +512,7 @@ func TestAntigravitySQLiteDeduplicatesIDsAndStepsAcrossRuns(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 100, updateTotals(hh).input)
 
-	// Row 2 duplicates resp-1; row 3 has a new ID but references already-seen step 1 and new step 2.
+	// Row 2 duplicates resp-1 while row 3 has a new ID referencing already-seen step 1 and new step 2.
 	updateSQL(t, db, `INSERT INTO gen_metadata VALUES(2, ?), (3, ?)`,
 		encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:01:00Z", 999, 99, 2),
 		encodeAntigravityGenRow("resp-2", "gemini-2.5-pro", "2026-09-20T10:02:00Z", 50, 10, 1, 2),
@@ -517,9 +562,11 @@ func TestAntigravitySQLiteOldestFirstAndPartialProgressOnBudget(t *testing.T) {
 	home := updateTestHome(t)
 	olderPath := filepath.Join(home, ".gemini", "antigravity", "conversations", "z-older.db")
 	newerPath := filepath.Join(home, ".gemini", "antigravity", "conversations", "a-newer.db")
+	newestPath := filepath.Join(home, ".gemini", "antigravity", "conversations", "b-newest.db")
 
 	olderRow := encodeAntigravityGenRow("resp-old", "gemini-2.5-pro", "2026-09-20T10:00:00Z", 11, 1)
 	newerRow := encodeAntigravityGenRow("resp-new", "gemini-2.5-pro", "2026-09-20T11:00:00Z", 22, 2)
+	newestRow := encodeAntigravityGenRow("resp-newest", "gemini-2.5-pro", "2026-09-20T12:00:00Z", 33, 3)
 
 	olderDB := updateDB(t, olderPath)
 	updateSQL(t, olderDB, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
@@ -531,26 +578,147 @@ func TestAntigravitySQLiteOldestFirstAndPartialProgressOnBudget(t *testing.T) {
 	updateSQL(t, newerDB, `INSERT INTO gen_metadata VALUES(1, ?)`, newerRow)
 	require.NoError(t, newerDB.Close())
 
+	newestDB := updateDB(t, newestPath)
+	updateSQL(t, newestDB, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
+	updateSQL(t, newestDB, `INSERT INTO gen_metadata VALUES(1, ?)`, newestRow)
+	require.NoError(t, newestDB.Close())
+
 	t1 := time.Date(2026, 9, 20, 10, 0, 0, 0, time.UTC)
 	t2 := time.Date(2026, 9, 20, 11, 0, 0, 0, time.UTC)
+	t3 := time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)
 
 	require.NoError(t, os.Chtimes(olderPath, t1, t1))
 	require.NoError(t, os.Chtimes(newerPath, t2, t2))
+	require.NoError(t, os.Chtimes(newestPath, t3, t3))
 
-	// Allow only enough bytes for olderRow so newerRow exhausts the budget.
-	ctx, _ := antigravityBudgetCtx(t, aiSQLiteByteLimit-int64(len(olderRow)))
+	// Allow only enough bytes for olderRow so newerRow exhausts the budget before newestPath is opened.
+	ctx, budget1 := antigravityBudgetCtx(t, aiSQLiteByteLimit-int64(len(olderRow)))
 	hh, err := (Gemini{}).antigravitySQLite(ctx, home)
 	require.NoError(t, err)
 	require.Len(t, hh, 1)
 	assert.EqualValues(t, 11, hh[0].AIInputTokens)
+	assert.EqualValues(t, aiSQLiteByteLimit+int64(len(newerRow)), budget1.bytes)
 
-	// Next run skips z-older.db (unchanged fast-path) and parses a-newer.db.
+	newestCursorPath, err := aiSQLiteCursorPath(t.Context(), (Gemini{}).Name(), newestPath, "antigravity")
+	require.NoError(t, err)
+
+	_, statErr := os.Stat(newestCursorPath)
+	assert.True(t, os.IsNotExist(statErr))
+
+	// Next run skips z-older.db (unchanged fast-path) and parses a-newer.db and b-newest.db.
 	ctx2, budget2 := antigravityBudgetCtx(t, 0)
 	hh, err = (Gemini{}).antigravitySQLite(ctx2, home)
 	require.NoError(t, err)
-	require.Len(t, hh, 1)
-	assert.EqualValues(t, 22, hh[0].AIInputTokens)
-	assert.EqualValues(t, len(newerRow), budget2.bytes)
+	require.Len(t, hh, 2)
+	assert.EqualValues(t, 55, updateTotals(hh).input)
+	assert.EqualValues(t, len(newerRow)+len(newestRow), budget2.bytes)
+}
+
+func TestAntigravitySQLiteMultiBatchPaginationAndResume(t *testing.T) {
+	home := updateTestHome(t)
+	path := filepath.Join(home, ".gemini", "antigravity", "conversations", "session.db")
+	db := updateDB(t, path)
+	updateSQL(t, db, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
+
+	t1 := time.Date(2026, 9, 20, 10, 0, 0, 0, time.UTC)
+
+	var first33Bytes int64
+
+	for i := 1; i <= 35; i++ {
+		row := encodeAntigravityGenRow(
+			fmt.Sprintf("resp-%02d", i),
+			"gemini-2.5-pro",
+			t1.Format(time.RFC3339),
+			10,
+			1,
+		)
+		updateSQL(t, db, `INSERT INTO gen_metadata VALUES(?, ?)`, i, row)
+
+		if i <= 33 {
+			first33Bytes += int64(len(row))
+		}
+	}
+
+	require.NoError(t, db.Close())
+	require.NoError(t, os.Chtimes(path, t1, t1))
+
+	// Finish batch 1 (32 rows) and one row of batch 2 before exhausting the byte budget.
+	ctx1, _ := antigravityBudgetCtx(t, aiSQLiteByteLimit-first33Bytes)
+	hh, err := (Gemini{After: t1}).antigravitySQLite(ctx1, home)
+	require.NoError(t, err)
+	require.Len(t, hh, 33)
+	assert.EqualValues(t, 330, updateTotals(hh).input)
+
+	// Advance After past the DB modTime and row timestamps while leaving the DB unchanged.
+	// Also add an unseen historical DB to verify non-pending DBs are skipped when cursor files exist.
+	unseenPath := filepath.Join(home, ".gemini", "antigravity", "conversations", "unseen.db")
+	unseenDB := updateDB(t, unseenPath)
+	updateSQL(t, unseenDB, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`)
+	updateSQL(t, unseenDB, `INSERT INTO gen_metadata VALUES(1, ?)`,
+		encodeAntigravityGenRow("resp-unseen", "gemini-2.5-pro", t1.Format(time.RFC3339), 999, 99))
+	require.NoError(t, unseenDB.Close())
+	require.NoError(t, os.Chtimes(unseenPath, t1, t1))
+
+	later := t1.Add(time.Hour)
+	ctx2, _ := antigravityBudgetCtx(t, 0)
+	hh, err = (Gemini{After: later}).antigravitySQLite(ctx2, home)
+	require.NoError(t, err)
+	require.Len(t, hh, 2)
+	assert.EqualValues(t, 20, updateTotals(hh).input)
+
+	ctx3, budget3 := antigravityBudgetCtx(t, 0)
+	hh, err = (Gemini{After: later}).antigravitySQLite(ctx3, home)
+	require.NoError(t, err)
+	assert.Empty(t, hh)
+	assert.Zero(t, budget3.bytes)
+}
+
+func TestAntigravitySQLiteStepsBudgetExhaustionRetriesBatch(t *testing.T) {
+	home := updateTestHome(t)
+	path := filepath.Join(home, ".gemini", "antigravity", "conversations", "session.db")
+	db := updateDB(t, path)
+	updateSQL(t, db, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB); CREATE TABLE steps(idx INTEGER, metadata BLOB);`)
+
+	row1 := encodeAntigravityGenRow("resp-1", "gemini-2.5-pro", "2026-09-20T10:00:00Z", 100, 20, 1)
+	step1 := encodeAntigravityToolStep(t, "read_file", map[string]any{"Path": "/workspace/one.go"})
+	updateSQL(t, db, `INSERT INTO gen_metadata VALUES(1, ?)`, row1)
+	updateSQL(t, db, `INSERT INTO steps VALUES(1, ?)`, step1)
+	require.NoError(t, db.Close())
+
+	// Fit row1 but exceed the byte budget while reading step1 in antigravityFetchSteps.
+	ctx1, _ := antigravityBudgetCtx(t, aiSQLiteByteLimit-int64(len(row1)))
+	hh, err := (Gemini{}).antigravitySQLite(ctx1, home)
+	require.NoError(t, err)
+	assert.Empty(t, hh)
+
+	cursorPath, err := aiSQLiteCursorPath(t.Context(), (Gemini{}).Name(), path, "antigravity")
+	require.NoError(t, err)
+
+	cursor, err := readAntigravitySQLiteCursor(t.Context(), cursorPath)
+	require.NoError(t, err)
+	assert.True(t, cursor.Pending)
+	assert.Nil(t, cursor.LastIdx)
+
+	ctx2, _ := antigravityBudgetCtx(t, 0)
+	hh, err = (Gemini{}).antigravitySQLite(ctx2, home)
+	require.NoError(t, err)
+	assert.EqualValues(t, 100, updateTotals(hh).input)
+
+	var files []string
+
+	for _, h := range hh {
+		if h.EntityType == heartbeat.FileType {
+			files = append(files, h.Entity)
+		}
+	}
+
+	assert.Equal(t, []string{"/workspace/one.go"}, files)
+
+	ctx3, budget3 := antigravityBudgetCtx(t, 0)
+	hh, err = (Gemini{}).antigravitySQLite(ctx3, home)
+	require.NoError(t, err)
+	assert.Empty(t, hh)
+	assert.Zero(t, budget3.bytes)
 }
 
 func TestAntigravitySQLiteSkipsCorruptDB(t *testing.T) {

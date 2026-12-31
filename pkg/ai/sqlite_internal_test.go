@@ -514,7 +514,7 @@ func TestGenericAISQLitePendingTablesRunFirst(t *testing.T) {
 		})
 	}
 	got, err := parseGenericAISQLiteDB(budget(), provider, path)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, errAISQLiteByteBudget)
 	require.Len(t, got, 1)
 
 	_, err = db.Exec(`UPDATE first SET payload = replace(payload, '10', '20')`)
@@ -522,9 +522,68 @@ func TestGenericAISQLitePendingTablesRunFirst(t *testing.T) {
 
 	provider.config.After = time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC)
 	got, err = parseGenericAISQLiteDB(budget(), provider, path)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, errAISQLiteByteBudget)
 	require.Len(t, got, 1)
 	assert.Equal(t, int64(10), got[0].AIInputTokens)
+}
+
+func TestGenericAISQLiteStopsOnByteBudgetAcrossTablesAndDBs(t *testing.T) {
+	t.Setenv("WAKATIME_HOME", t.TempDir())
+
+	dir := t.TempDir()
+	path1 := filepath.Join(dir, "a-first.sqlite")
+	path2 := filepath.Join(dir, "b-second.sqlite")
+
+	openFixture := func(path string) *sql.DB {
+		db, err := sql.Open("sqlite", path)
+		require.NoError(t, err)
+		db.SetMaxOpenConns(1)
+		_, err = db.Exec("PRAGMA synchronous = OFF")
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+		return db
+	}
+
+	payload := `{"timestamp":"2026-09-06T12:00:00Z","input_tokens":10}`
+
+	db1 := openFixture(path1)
+	_, err := db1.Exec(`
+		CREATE TABLE first (payload TEXT);
+		CREATE TABLE second (payload TEXT);
+		CREATE TABLE third (payload TEXT);
+	`)
+	require.NoError(t, err)
+	_, err = db1.Exec(
+		`INSERT INTO first VALUES (?); INSERT INTO second VALUES (?); INSERT INTO third VALUES (?)`,
+		payload, payload, payload,
+	)
+	require.NoError(t, err)
+
+	db2 := openFixture(path2)
+	_, err = db2.Exec(`CREATE TABLE events (payload TEXT)`)
+	require.NoError(t, err)
+	_, err = db2.Exec(`INSERT INTO events VALUES (?)`, payload)
+	require.NoError(t, err)
+
+	provider := genericAIProvider{parser: ZCode{}, sqliteRoots: []string{path1, path2}}
+	budget := &aiSQLiteBudget{bytes: aiSQLiteByteLimit - int64(len(payload))}
+	ctx := context.WithValue(t.Context(), aiSQLiteBudgetKey{}, budget)
+
+	got, err := parseGenericAISQLite(ctx, provider)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.EqualValues(t, aiSQLiteByteLimit+int64(len(payload)), budget.bytes)
+
+	cursorPath2, err := genericAISQLiteCursorPath(t.Context(), provider, path2, "events")
+	require.NoError(t, err)
+
+	_, statErr := os.Stat(cursorPath2)
+	assert.True(t, os.IsNotExist(statErr))
+
+	got, err = parseGenericAISQLite(aiSQLiteBudgetContext(t.Context()), provider)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
 }
 
 func TestGenericAISQLiteMutableJSONRows(t *testing.T) {

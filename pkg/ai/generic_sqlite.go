@@ -142,8 +142,12 @@ func parseGenericAISQLiteDB(
 		heartbeats = append(heartbeats, parsed...)
 
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return heartbeats, ctxErr
+			if isAISQLiteBudgetErr(ctx, err) {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return heartbeats, ctxErr
+				}
+
+				return heartbeats, err
 			}
 
 			logger.Warnf("failed parsing %s sqlite table %q from %q: %s", provider.parser.Name(), table, path, err)

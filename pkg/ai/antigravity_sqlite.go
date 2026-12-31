@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wakatime/wakatime-cli/pkg/ini"
 	"github.com/wakatime/wakatime-cli/pkg/log"
 )
 
@@ -35,6 +36,13 @@ type antigravitySQLiteCursor struct {
 	SeenSteps   []uint64  `json:"seen_steps,omitempty"`
 }
 
+func (c *antigravitySQLiteCursor) resetProgress() {
+	c.LastIdx = nil
+	c.LastStamp = time.Time{}
+	c.SeenIDs = nil
+	c.SeenSteps = nil
+}
+
 type antigravityDBCandidate struct {
 	transcript antigravityTranscript
 	modTime    time.Time
@@ -47,7 +55,6 @@ type antigravityGenRow struct {
 
 type antigravityDecodedRow struct {
 	idx         int64
-	root        []antigravityProtoField
 	chat        []antigravityProtoField
 	usage       []antigravityProtoField
 	rawID       string
@@ -158,7 +165,7 @@ func (g Gemini) antigravitySQLite(ctx context.Context, home string) (Heartbeats,
 	parseCtx, cancel := aiSQLiteContext(ctx)
 	defer cancel()
 
-	candidates, err := g.antigravityCandidateDBs(home)
+	candidates, err := g.antigravityCandidateDBs(ctx, home)
 	if err != nil {
 		return nil, err
 	}
@@ -181,15 +188,18 @@ func (g Gemini) antigravitySQLite(ctx context.Context, home string) (Heartbeats,
 			if isAISQLiteBudgetErr(parseCtx, err) {
 				break
 			}
-
-			continue
 		}
 	}
 
 	return result, nil
 }
 
-func (g Gemini) antigravityCandidateDBs(home string) ([]antigravityDBCandidate, error) {
+func (g Gemini) antigravityCandidateDBs(ctx context.Context, home string) ([]antigravityDBCandidate, error) {
+	cursorFiles, err := antigravityCursorFiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	var candidates []antigravityDBCandidate
 
 	for _, product := range antigravityProductDirs() {
@@ -205,7 +215,9 @@ func (g Gemini) antigravityCandidateDBs(home string) ([]antigravityDBCandidate, 
 
 				modTime, ok := aiSQLiteModTime(path)
 				if !after.IsZero() && (!ok || !timestampAtOrAfterCutoff(modTime, after)) {
-					continue
+					if !g.antigravityHasPendingCursor(ctx, path, cursorFiles) {
+						continue
+					}
 				}
 
 				candidates = append(candidates, antigravityDBCandidate{
@@ -232,41 +244,58 @@ func (g Gemini) antigravityCandidateDBs(home string) ([]antigravityDBCandidate, 
 	return candidates, nil
 }
 
-func readAntigravitySQLiteCursor(ctx context.Context, path string) (antigravitySQLiteCursor, error) {
-	contents, err := os.ReadFile(filepath.Clean(path))
+func antigravityCursorFiles(ctx context.Context) (map[string]struct{}, error) {
+	dir, err := ini.WakaResourcesDir(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	entries, err := os.ReadDir(filepath.Join(dir, "ai-sqlite"))
 	if os.IsNotExist(err) {
-		return antigravitySQLiteCursor{}, nil
+		return nil, nil
 	}
 
 	if err != nil {
-		return antigravitySQLiteCursor{}, err
+		return nil, err
 	}
 
-	var cursor antigravitySQLiteCursor
-	if err := json.Unmarshal(contents, &cursor); err != nil {
-		log.Extract(ctx).Warnf("failed decoding Antigravity sqlite cursor %q, resetting: %s", path, err)
-		return antigravitySQLiteCursor{}, nil
+	files := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			files[entry.Name()] = struct{}{}
+		}
 	}
 
-	return cursor, nil
+	return files, nil
 }
 
-func writeAntigravitySQLiteCursor(path string, cursor antigravitySQLiteCursor) error {
-	contents, err := json.Marshal(cursor)
-	if err != nil {
-		return err
+func (g Gemini) antigravityHasPendingCursor(
+	ctx context.Context,
+	path string,
+	cursorFiles map[string]struct{},
+) bool {
+	if len(cursorFiles) == 0 {
+		return false
 	}
 
-	return atomicWriteFile(filepath.Dir(path), ".cursor-*", path, contents)
+	cursorPath, err := aiSQLiteCursorPath(ctx, g.Name(), path, "antigravity")
+	if err != nil {
+		return false
+	}
+
+	if _, exists := cursorFiles[filepath.Base(cursorPath)]; !exists {
+		return false
+	}
+
+	cursor, err := readAntigravitySQLiteCursor(ctx, cursorPath)
+
+	return err == nil && cursor.Version == antigravitySQLiteCursorVersion && cursor.Pending
 }
 
 func (g Gemini) parseAntigravityDB(ctx context.Context, transcript antigravityTranscript) (Heartbeats, error) {
-	ctx, cancel := aiSQLiteContext(ctx)
-	defer cancel()
-
 	after := ParserConfig(g).sessionAfter(transcript.sessionID)
 
-	cursorPath, err := aiSQLiteCursorPath(ctx, (Gemini{}).Name(), transcript.path, "antigravity")
+	cursorPath, err := aiSQLiteCursorPath(ctx, g.Name(), transcript.path, "antigravity")
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +327,6 @@ func (g Gemini) parseAntigravityDB(ctx context.Context, transcript antigravityTr
 	}
 
 	cursor.Fingerprint = fingerprint
-	cutoff := cursor.Cutoff
 
 	db, err := openAISQLiteDB(ctx, transcript.path)
 	if err != nil {
@@ -335,7 +363,35 @@ func (g Gemini) parseAntigravityDB(ctx context.Context, transcript antigravityTr
 
 	clock.previous = cursor.LastStamp
 
-	return g.parseAntigravityBatches(ctx, db, transcript, cursorPath, cutoff, hasSteps, clock, cursor)
+	return g.parseAntigravityBatches(ctx, db, transcript, cursorPath, hasSteps, clock, cursor)
+}
+
+func readAntigravitySQLiteCursor(ctx context.Context, path string) (antigravitySQLiteCursor, error) {
+	contents, err := os.ReadFile(filepath.Clean(path))
+	if os.IsNotExist(err) {
+		return antigravitySQLiteCursor{}, nil
+	}
+
+	if err != nil {
+		return antigravitySQLiteCursor{}, err
+	}
+
+	var cursor antigravitySQLiteCursor
+	if err := json.Unmarshal(contents, &cursor); err != nil {
+		log.Extract(ctx).Warnf("failed decoding Antigravity sqlite cursor %q, resetting: %s", path, err)
+		return antigravitySQLiteCursor{}, nil
+	}
+
+	return cursor, nil
+}
+
+func writeAntigravitySQLiteCursor(path string, cursor antigravitySQLiteCursor) error {
+	contents, err := json.Marshal(cursor)
+	if err != nil {
+		return err
+	}
+
+	return atomicWriteFile(filepath.Dir(path), ".cursor-*", path, contents)
 }
 
 func prepareAntigravityCursor(
@@ -351,16 +407,13 @@ func prepareAntigravityCursor(
 
 	if !maxIdx.Valid {
 		cursor.Pending = false
-		cursor.LastIdx = nil
+		cursor.resetProgress()
 
 		return true, writeAntigravitySQLiteCursor(cursorPath, *cursor)
 	}
 
 	if cursor.LastIdx != nil && maxIdx.Int64 < *cursor.LastIdx {
-		cursor.LastIdx = nil
-		cursor.LastStamp = time.Time{}
-		cursor.SeenIDs = nil
-		cursor.SeenSteps = nil
+		cursor.resetProgress()
 
 		return false, nil
 	}
@@ -379,7 +432,6 @@ func (g Gemini) parseAntigravityBatches(
 	db *sql.DB,
 	transcript antigravityTranscript,
 	cursorPath string,
-	cutoff time.Time,
 	hasSteps bool,
 	clock *transcriptClock,
 	cursor antigravitySQLiteCursor,
@@ -403,7 +455,7 @@ func (g Gemini) parseAntigravityBatches(
 
 	for cursor.Pending {
 		batch, batchErr := antigravityGenBatch(ctx, db, cursor.LastIdx)
-		decoded, neededSteps := antigravityPrepareBatch(batch, cutoff, clock, seenIDs, seenSteps)
+		decoded, neededSteps := antigravityPrepareBatch(batch, cursor.Cutoff, clock, seenIDs, seenSteps)
 
 		var batchSteps map[uint64][]byte
 
@@ -563,7 +615,6 @@ func antigravityPrepareBatch(
 		metadata := antigravityProto(antigravityField(chat, 9).bytes)
 		stamp := clock.resolve(id, antigravityProtoTime(antigravityField(metadata, 4)))
 
-		entry.root = root
 		entry.chat = chat
 		entry.usage = usage
 		entry.rawID = rawID
@@ -592,8 +643,7 @@ func antigravityPrepareBatch(
 func antigravityFetchSteps(ctx context.Context, db *sql.DB, indices []uint64) (map[uint64][]byte, error) {
 	steps := make(map[uint64][]byte, len(indices))
 
-	for start := 0; start < len(indices); start += antigravityStepsChunkSize {
-		chunk := indices[start:min(start+antigravityStepsChunkSize, len(indices))]
+	for chunk := range slices.Chunk(indices, antigravityStepsChunkSize) {
 		args := make([]any, 0, len(chunk))
 
 		for _, idx := range chunk {
@@ -725,14 +775,14 @@ func (g Gemini) antigravityRow(
 		)
 	}
 
-	tools, newSteps := g.antigravityTools(transcript, row.root, steps, event, seenSteps)
+	tools, newSteps := g.antigravityTools(transcript, row.stepIndices, steps, event, seenSteps)
 
 	return append(emitted, tools...), newSteps
 }
 
 func (g Gemini) antigravityTools(
 	transcript antigravityTranscript,
-	root []antigravityProtoField,
+	stepIndices []uint64,
 	steps map[uint64][]byte,
 	event genericAIEvent,
 	seenSteps map[uint64]bool,
@@ -744,7 +794,7 @@ func (g Gemini) antigravityTools(
 
 	model, stamp := event.model, event.timestamp
 
-	for _, index := range antigravityStepIndices(root) {
+	for _, index := range stepIndices {
 		if seenSteps[index] {
 			continue
 		}
