@@ -306,7 +306,6 @@ func parseAIHeartbeats(
 	userAgents map[string]string,
 	config Config,
 ) (Heartbeats, error) {
-	ctx = aiSQLiteBudgetContext(ctx)
 	ctx = context.WithValue(ctx, wslHomesKey{}, wslHomes(ctx))
 	logger := log.Extract(ctx)
 
@@ -394,7 +393,7 @@ func parseAIHeartbeats(
 			before = checkpoints.Parsers[p.Name()].clone()
 		}
 
-		heartbeats, err := parseHeartbeats(ctx, p, func(report aiPanicReport) {
+		heartbeats, err := parseHeartbeats(aiSQLiteBudgetContext(ctx), p, func(report aiPanicReport) {
 			if logger.IsVerboseEnabled() {
 				report.Logs = logs.String()
 			}

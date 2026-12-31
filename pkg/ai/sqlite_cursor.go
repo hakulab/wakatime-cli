@@ -81,7 +81,7 @@ func genericAISQLiteRowID(ctx context.Context, db *sql.DB, table string) (string
 	return "", nil
 }
 
-func genericAISQLiteCursorPath(ctx context.Context, provider genericAIProvider, path, table string) (string, error) {
+func aiSQLiteCursorPath(ctx context.Context, namespace, path, scope string) (string, error) {
 	dir, err := ini.WakaResourcesDir(ctx)
 	if err != nil {
 		return "", err
@@ -92,9 +92,13 @@ func genericAISQLiteCursorPath(ctx context.Context, provider genericAIProvider, 
 		return "", err
 	}
 
-	key := sha256.Sum256([]byte(provider.parser.Name() + "\x00" + absolute + "\x00" + table))
+	key := sha256.Sum256([]byte(namespace + "\x00" + absolute + "\x00" + scope))
 
 	return filepath.Join(dir, "ai-sqlite", fmt.Sprintf("%x.json", key)), nil
+}
+
+func genericAISQLiteCursorPath(ctx context.Context, provider genericAIProvider, path, table string) (string, error) {
+	return aiSQLiteCursorPath(ctx, provider.parser.Name(), path, table)
 }
 
 func prepareGenericAISQLiteCursors(
@@ -168,10 +172,11 @@ func writeGenericAISQLiteCursor(path string, cursor genericAISQLiteCursor) error
 	return atomicWriteFile(filepath.Dir(path), ".cursor-*", path, contents)
 }
 
-// Fingerprint both files: WAL commits need not touch the database file. Include
-// header and tail bytes as well as file times to handle reused WAL files and
-// filesystems whose modification times have coarse resolution.
-func genericAISQLiteFingerprint(path string) (string, error) {
+// Fingerprint both files: WAL commits need not touch the database file, while a
+// zero-byte WAL carries no uncommitted frames. Include header and tail bytes as
+// well as file times to handle reused WAL files and filesystems whose
+// modification times have coarse resolution.
+func aiSQLiteFingerprint(path string) (string, error) {
 	digest := sha256.New()
 
 	for _, name := range []string{path, path + "-wal"} {
@@ -188,6 +193,11 @@ func genericAISQLiteFingerprint(path string) (string, error) {
 		if err != nil {
 			_ = file.Close()
 			return "", err
+		}
+
+		if name != path && info.Size() == 0 {
+			_ = file.Close()
+			continue
 		}
 
 		_, _ = fmt.Fprintf(digest, "%s:%d:%d:", name, info.Size(), info.ModTime().UnixNano())
@@ -220,7 +230,7 @@ func parseGenericAISQLiteIncremental(
 		return nil, fmt.Errorf("failed reading sqlite cursor: %w", err)
 	}
 
-	fingerprint, err := genericAISQLiteFingerprint(path)
+	fingerprint, err := aiSQLiteFingerprint(path)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +302,7 @@ func parseGenericAISQLiteIncremental(
 			cursor.Hashes = cursor.ScanHashes
 			cursor.ScanHashes = nil
 
-			current, err := genericAISQLiteFingerprint(path)
+			current, err := aiSQLiteFingerprint(path)
 			if err != nil {
 				parseErr = err
 				break

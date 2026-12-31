@@ -90,6 +90,39 @@ func TestGenericAISQLitePropagatesCancellation(t *testing.T) {
 	assert.Nil(t, got)
 }
 
+type cancelOnBudgetLookupCtx struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelOnBudgetLookupCtx) Value(key any) any {
+	if _, ok := key.(aiSQLiteBudgetKey); ok {
+		c.cancel()
+	}
+
+	return c.Context.Value(key)
+}
+
+func TestGenericAISQLiteDBPropagatesMidScanCancellation(t *testing.T) {
+	db, path := sqliteTestDB(t)
+	_, err := db.Exec(`CREATE TABLE events (payload TEXT)`)
+	require.NoError(t, err)
+
+	payload := `{"timestamp":"2026-09-06T12:00:00Z","session_id":"s","input_tokens":10}`
+	_, err = db.Exec(`INSERT INTO events VALUES (?), (?)`, payload, payload)
+	require.NoError(t, err)
+
+	baseCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	ctx := cancelOnBudgetLookupCtx{Context: baseCtx, cancel: cancel}
+
+	got, err := parseGenericAISQLiteDB(ctx, genericAIProvider{parser: ZCode{}}, path)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, got, 1)
+	assert.Equal(t, int64(10), got[0].AIInputTokens)
+}
+
 func TestGenericAISQLiteCursorResumesAfterBudget(t *testing.T) {
 	db, path := sqliteTestDB(t)
 	_, err := db.Exec(`CREATE TABLE events (payload TEXT)`)
@@ -246,12 +279,66 @@ func TestAISQLiteSharedBudgetAndCancellation(t *testing.T) {
 func TestAISQLiteWALModifiedAfter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.vscdb")
 	cutoff := time.Now().Add(-time.Hour)
+	old := cutoff.Add(-time.Hour)
 
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
-	require.NoError(t, os.Chtimes(path, cutoff.Add(-time.Hour), cutoff.Add(-time.Hour)))
+	require.NoError(t, os.Chtimes(path, old, old))
 	assert.False(t, aiSQLiteModifiedAfter(path, cutoff))
+
+	// A zero-byte WAL carries no uncommitted frames and must not trigger parsing.
 	require.NoError(t, os.WriteFile(path+"-wal", nil, 0o600))
+	assert.False(t, aiSQLiteModifiedAfter(path, cutoff))
+
+	require.NoError(t, os.WriteFile(path+"-wal", []byte("wal-frame"), 0o600))
 	assert.True(t, aiSQLiteModifiedAfter(path, cutoff))
+
+	require.NoError(t, os.Chtimes(path+"-wal", old, old))
+	assert.False(t, aiSQLiteModifiedAfter(path, cutoff))
+}
+
+func TestAISQLiteFingerprintIgnoresEmptyWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	require.NoError(t, os.WriteFile(path, []byte("sqlite-bytes"), 0o600))
+
+	withoutWAL, err := aiSQLiteFingerprint(path)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(path+"-wal", nil, 0o600))
+
+	withEmptyWAL, err := aiSQLiteFingerprint(path)
+	require.NoError(t, err)
+	assert.Equal(t, withoutWAL, withEmptyWAL)
+
+	require.NoError(t, os.WriteFile(path+"-wal", []byte("wal-frame"), 0o600))
+
+	withNonEmptyWAL, err := aiSQLiteFingerprint(path)
+	require.NoError(t, err)
+	assert.NotEqual(t, withoutWAL, withNonEmptyWAL)
+}
+
+func TestAISQLiteBudgetIsolatedPerParser(t *testing.T) {
+	first := aiSQLiteBudgetContext(t.Context())
+	second := aiSQLiteBudgetContext(first)
+
+	assert.NotSame(t, first.Value(aiSQLiteBudgetKey{}), second.Value(aiSQLiteBudgetKey{}))
+
+	firstBudget := first.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget)
+	firstBudget.bytes = aiSQLiteByteLimit
+	firstBudget.spent = aiSQLiteTimeout
+
+	firstParseCtx, firstCancel := aiSQLiteContext(first)
+	defer firstCancel()
+
+	require.ErrorIs(t, firstParseCtx.Err(), context.DeadlineExceeded)
+	assert.True(t, isAISQLiteBudgetErr(firstParseCtx, nil))
+	require.ErrorIs(t, aiSQLiteRead(first, "x"), errAISQLiteByteBudget)
+	assert.True(t, isAISQLiteBudgetErr(t.Context(), aiSQLiteRead(first, "x")))
+
+	secondParseCtx, secondCancel := aiSQLiteContext(second)
+	defer secondCancel()
+
+	require.NoError(t, secondParseCtx.Err())
+	require.NoError(t, aiSQLiteRead(secondParseCtx, "x"))
 }
 
 func TestGenericAISQLiteJSONText(t *testing.T) {
@@ -460,7 +547,7 @@ func TestGenericAISQLitePendingTablesRunFirst(t *testing.T) {
 		})
 	}
 	got, err := parseGenericAISQLiteDB(budget(), provider, path)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, errAISQLiteByteBudget)
 	require.Len(t, got, 1)
 
 	_, err = db.Exec(`UPDATE first SET payload = replace(payload, '10', '20')`)
@@ -468,9 +555,57 @@ func TestGenericAISQLitePendingTablesRunFirst(t *testing.T) {
 
 	provider.config.After = time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC)
 	got, err = parseGenericAISQLiteDB(budget(), provider, path)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, errAISQLiteByteBudget)
 	require.Len(t, got, 1)
 	assert.Equal(t, int64(10), got[0].AIInputTokens)
+}
+
+func TestGenericAISQLiteStopsOnByteBudgetAcrossTablesAndDBs(t *testing.T) {
+	t.Setenv("WAKATIME_HOME", t.TempDir())
+
+	dir := t.TempDir()
+	path1 := filepath.Join(dir, "a-first.sqlite")
+	path2 := filepath.Join(dir, "b-second.sqlite")
+
+	payload := `{"timestamp":"2026-09-06T12:00:00Z","input_tokens":10}`
+
+	db1 := updateDB(t, path1)
+	_, err := db1.Exec(`
+		CREATE TABLE first (payload TEXT);
+		CREATE TABLE second (payload TEXT);
+		CREATE TABLE third (payload TEXT);
+	`)
+	require.NoError(t, err)
+	_, err = db1.Exec(
+		`INSERT INTO first VALUES (?); INSERT INTO second VALUES (?); INSERT INTO third VALUES (?)`,
+		payload, payload, payload,
+	)
+	require.NoError(t, err)
+
+	db2 := updateDB(t, path2)
+	_, err = db2.Exec(`CREATE TABLE events (payload TEXT)`)
+	require.NoError(t, err)
+	_, err = db2.Exec(`INSERT INTO events VALUES (?)`, payload)
+	require.NoError(t, err)
+
+	provider := genericAIProvider{parser: ZCode{}, sqliteRoots: []string{path1, path2}}
+	budget := &aiSQLiteBudget{bytes: aiSQLiteByteLimit - int64(len(payload))}
+	ctx := context.WithValue(t.Context(), aiSQLiteBudgetKey{}, budget)
+
+	got, err := parseGenericAISQLite(ctx, provider)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.EqualValues(t, aiSQLiteByteLimit+int64(len(payload)), budget.bytes)
+
+	cursorPath2, err := genericAISQLiteCursorPath(t.Context(), provider, path2, "events")
+	require.NoError(t, err)
+
+	_, statErr := os.Stat(cursorPath2)
+	assert.True(t, os.IsNotExist(statErr))
+
+	got, err = parseGenericAISQLite(aiSQLiteBudgetContext(t.Context()), provider)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
 }
 
 func TestGenericAISQLiteMutableJSONRows(t *testing.T) {

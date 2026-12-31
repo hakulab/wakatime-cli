@@ -347,9 +347,9 @@ func TestZCodeParseResumesRequestUsageAndPrompts(t *testing.T) {
 	ctx := aiSQLiteBudgetContext(t.Context())
 	ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget).bytes = aiSQLiteByteLimit - 1500
 	got, err := parseGenericAISQLiteDB(ctx, provider, path)
-	// The DB wrapper logs a per-table byte-limit error and returns the completed
-	// rows. Both tables must retain their original cutoff for the next run.
-	require.NoError(t, err)
+	// The DB wrapper returns the byte-budget error together with the completed
+	// rows so callers stop scanning further databases while preserving cutoffs.
+	require.ErrorIs(t, err, errAISQLiteByteBudget)
 	require.NotEmpty(t, got)
 	require.Less(t, len(got), aiSQLiteBatchSize)
 
