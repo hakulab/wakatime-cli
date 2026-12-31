@@ -246,12 +246,66 @@ func TestAISQLiteSharedBudgetAndCancellation(t *testing.T) {
 func TestAISQLiteWALModifiedAfter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.vscdb")
 	cutoff := time.Now().Add(-time.Hour)
+	old := cutoff.Add(-time.Hour)
 
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
-	require.NoError(t, os.Chtimes(path, cutoff.Add(-time.Hour), cutoff.Add(-time.Hour)))
+	require.NoError(t, os.Chtimes(path, old, old))
 	assert.False(t, aiSQLiteModifiedAfter(path, cutoff))
+
+	// A zero-byte WAL carries no uncommitted frames and must not trigger parsing.
 	require.NoError(t, os.WriteFile(path+"-wal", nil, 0o600))
+	assert.False(t, aiSQLiteModifiedAfter(path, cutoff))
+
+	require.NoError(t, os.WriteFile(path+"-wal", []byte("wal-frame"), 0o600))
 	assert.True(t, aiSQLiteModifiedAfter(path, cutoff))
+
+	require.NoError(t, os.Chtimes(path+"-wal", old, old))
+	assert.False(t, aiSQLiteModifiedAfter(path, cutoff))
+}
+
+func TestAISQLiteFingerprintIgnoresEmptyWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.vscdb")
+	require.NoError(t, os.WriteFile(path, []byte("sqlite-bytes"), 0o600))
+
+	withoutWAL, err := aiSQLiteFingerprint(path)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(path+"-wal", nil, 0o600))
+
+	withEmptyWAL, err := aiSQLiteFingerprint(path)
+	require.NoError(t, err)
+	assert.Equal(t, withoutWAL, withEmptyWAL)
+
+	require.NoError(t, os.WriteFile(path+"-wal", []byte("wal-frame"), 0o600))
+
+	withNonEmptyWAL, err := aiSQLiteFingerprint(path)
+	require.NoError(t, err)
+	assert.NotEqual(t, withoutWAL, withNonEmptyWAL)
+}
+
+func TestAISQLiteBudgetIsolatedPerParser(t *testing.T) {
+	first := aiSQLiteBudgetContext(t.Context())
+	second := aiSQLiteBudgetContext(first)
+
+	assert.NotSame(t, first.Value(aiSQLiteBudgetKey{}), second.Value(aiSQLiteBudgetKey{}))
+
+	firstBudget := first.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget)
+	firstBudget.bytes = aiSQLiteByteLimit
+	firstBudget.spent = aiSQLiteTimeout
+
+	firstParseCtx, firstCancel := aiSQLiteContext(first)
+	defer firstCancel()
+
+	require.ErrorIs(t, firstParseCtx.Err(), context.DeadlineExceeded)
+	assert.True(t, isAISQLiteBudgetErr(firstParseCtx, nil))
+	require.ErrorIs(t, aiSQLiteRead(first, "x"), errAISQLiteByteBudget)
+	assert.True(t, isAISQLiteBudgetErr(t.Context(), aiSQLiteRead(first, "x")))
+
+	secondParseCtx, secondCancel := aiSQLiteContext(second)
+	defer secondCancel()
+
+	require.NoError(t, secondParseCtx.Err())
+	require.NoError(t, aiSQLiteRead(secondParseCtx, "x"))
 }
 
 func TestGenericAISQLiteJSONText(t *testing.T) {

@@ -105,24 +105,5 @@ func (c *transcriptClock) save() error {
 		return err
 	}
 
-	if err := os.MkdirAll(filepath.Dir(c.path), 0o700); err != nil {
-		return err
-	}
-
-	file, err := os.CreateTemp(filepath.Dir(c.path), ".timestamps-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name()) // nolint:errcheck
-
-	if _, err := file.Write(raw); err != nil {
-		_ = file.Close()
-		return err
-	}
-
-	if err := file.Close(); err != nil {
-		return err
-	}
-
-	return os.Rename(file.Name(), c.path)
+	return atomicWriteFile(filepath.Dir(c.path), ".timestamps-*", c.path, raw)
 }

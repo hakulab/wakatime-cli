@@ -44,7 +44,7 @@ func parseGenericAISQLite(
 
 			logger.Warnf("failed parsing %s sqlite transcript %q: %s", provider.parser.Name(), path, err)
 
-			if parseCtx.Err() != nil {
+			if isAISQLiteBudgetErr(parseCtx, err) {
 				break
 			}
 		}

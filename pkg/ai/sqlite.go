@@ -5,6 +5,7 @@ package ai
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -18,11 +19,13 @@ import (
 
 const (
 	aiSQLiteTimeout = 5 * time.Second
-	// The byte budget is shared by every SQLite parser in one sync. Cursor alone
+	// The byte budget applies per SQLite parser in one sync. Cursor alone
 	// can read 70 MB or more from its 5,000 most recent bubble rows plus joined
 	// file contents, so 64 MiB dropped all Cursor activity for heavy users.
 	aiSQLiteByteLimit = 256 * 1024 * 1024
 )
+
+var errAISQLiteByteBudget = errors.New("sqlite parsing exceeded byte budget")
 
 type aiSQLiteBudgetKey struct{}
 
@@ -76,7 +79,7 @@ func aiSQLiteBudgetContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, aiSQLiteBudgetKey{}, &aiSQLiteBudget{})
 }
 
-// Share the work budget across SQLite parsers, without cancelling unrelated
+// Enforce a per-parser SQLite work budget without cancelling unrelated
 // parsers or the editor heartbeat when the SQLite time allowance runs out.
 func aiSQLiteContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	budget, ok := ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget)
@@ -123,11 +126,38 @@ func aiSQLiteRead(ctx context.Context, values ...string) error {
 	if budget, ok := ctx.Value(aiSQLiteBudgetKey{}).(*aiSQLiteBudget); ok {
 		budget.bytes += size
 		if budget.bytes > aiSQLiteByteLimit {
-			return fmt.Errorf("sqlite parsing exceeded byte budget (%d bytes)", aiSQLiteByteLimit)
+			return fmt.Errorf("%w (%d bytes)", errAISQLiteByteBudget, aiSQLiteByteLimit)
 		}
 	}
 
 	return nil
+}
+
+func isAISQLiteBudgetErr(parseCtx context.Context, err error) bool {
+	return parseCtx.Err() != nil || errors.Is(err, errAISQLiteByteBudget)
+}
+
+// Writers can commit to the WAL without changing the database's mtime, while a
+// zero-byte WAL carries no uncommitted frames.
+func aiSQLiteModTime(path string) (time.Time, bool) {
+	var (
+		latest time.Time
+		ok     bool
+	)
+
+	if info, err := os.Stat(path); err == nil {
+		latest = info.ModTime()
+		ok = true
+	}
+
+	if info, err := os.Stat(path + "-wal"); err == nil && info.Size() > 0 {
+		if !ok || info.ModTime().After(latest) {
+			latest = info.ModTime()
+			ok = true
+		}
+	}
+
+	return latest, ok
 }
 
 func aiSQLiteModifiedAfter(path string, after time.Time) bool {
@@ -135,12 +165,7 @@ func aiSQLiteModifiedAfter(path string, after time.Time) bool {
 		return true
 	}
 
-	// Writers can commit to the WAL without changing the database's mtime.
-	for _, filename := range []string{path, path + "-wal"} {
-		if info, err := os.Stat(filename); err == nil && timestampAtOrAfterCutoff(info.ModTime(), after) {
-			return true
-		}
-	}
+	modTime, ok := aiSQLiteModTime(path)
 
-	return false
+	return ok && timestampAtOrAfterCutoff(modTime, after)
 }
