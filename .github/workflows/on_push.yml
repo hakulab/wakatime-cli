@@ -247,7 +247,7 @@ jobs:
         with:
           persist-credentials: false
       -
-        uses: hakulab/devkit/.github/actions/setup-nix@v12
+        uses: hakulab/devkit/.github/actions/setup-nix@v13
       -
         name: Check package
         run: nix flake check --all-systems --print-build-logs
@@ -286,7 +286,7 @@ jobs:
         run: test "$RESULT" = success
       -
         name: Check results
-        uses: hakulab/devkit/.github/actions/ci-result@v12
+        uses: hakulab/devkit/.github/actions/ci-result@v13
 
   version:
     name: Version
